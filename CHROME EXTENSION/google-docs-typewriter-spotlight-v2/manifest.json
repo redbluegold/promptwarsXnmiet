@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Typewriter Spotlight for Google Docs",
+  "version": "1.0.0",
+  "description": "Adds a moving typewriter carriage rail, upward warm spotlight cone, mechanical keystroke audio, carriage-return bell, and Zen mode to Google Docs.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://docs.google.com/document/*"
+      ],
+      "css": [
+        "styles.css"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

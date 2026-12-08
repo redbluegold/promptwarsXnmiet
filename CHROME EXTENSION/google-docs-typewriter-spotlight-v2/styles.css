@@ -1,0 +1,206 @@
+/* Typewriter Spotlight for Google Docs */
+
+#tw-spotlight-root {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 99990;
+  opacity: 0;
+  transition: opacity 0.35s ease;
+}
+
+#tw-spotlight-root.tw-active {
+  opacity: 1;
+}
+
+#tw-spotlight-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+}
+
+/* Horizontal typewriter rail beneath the active line */
+#tw-rail {
+  position: fixed;
+  top: 0;
+  left: 0;
+  height: 1.5px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(195, 200, 210, 0.45) 8%,
+    rgba(235, 238, 245, 0.78) 50%,
+    rgba(195, 200, 210, 0.45) 92%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.5);
+  transform: translateY(-50%);
+  transition: opacity 0.25s ease;
+}
+
+/* Sliding metallic lamp carriage */
+#tw-carriage {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 34px;
+  height: 9px;
+  margin-left: -17px;
+  margin-top: -4.5px;
+  border-radius: 999px;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    #fffdf5 0%,
+    #e5e7ec 32%,
+    #9fa5b2 74%,
+    #666c78 100%
+  );
+  box-shadow:
+    0 0 14px 3px rgba(255, 238, 198, 0.72),
+    0 -3px 16px 4px rgba(255, 228, 175, 0.55),
+    0 2px 6px rgba(0, 0, 0, 0.55),
+    inset 0 1px 1px rgba(255, 255, 255, 0.95);
+  will-change: transform;
+}
+
+/* Tiny glowing filament strip on top edge of carriage */
+#tw-carriage::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  left: 6px;
+  right: 6px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: #fff9e6;
+  box-shadow: 0 0 8px 2px rgba(255, 240, 200, 0.95);
+}
+
+/* Minimalist striker / cursor guide tick directly above the carriage */
+#tw-guide-tick {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 10px;
+  height: 7px;
+  margin-left: -5px;
+  pointer-events: none;
+  transition: margin-top 0.055s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+#tw-guide-tick::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 1px;
+  right: 1px;
+  height: 1.5px;
+  background: rgba(35, 38, 44, 0.85);
+  border-radius: 1px;
+}
+
+#tw-guide-tick::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 4.25px;
+  width: 1.5px;
+  height: 5px;
+  background: rgba(35, 38, 44, 0.85);
+  border-radius: 1px;
+}
+
+#tw-guide-tick.tw-strike {
+  margin-top: -2.5px;
+}
+
+/* Minimalist floating control HUD in top-right */
+#tw-hud {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  z-index: 99999;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  background: rgba(20, 24, 31, 0.72);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.25);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 11px;
+  color: rgba(240, 242, 247, 0.9);
+  opacity: 0.32;
+  transition: opacity 0.25s ease, transform 0.25s ease;
+  user-select: none;
+}
+
+#tw-hud:hover,
+#tw-hud.tw-hud-pinned {
+  opacity: 0.98;
+}
+
+#tw-hud button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: rgba(235, 238, 245, 0.72);
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+  letter-spacing: 0.01em;
+}
+
+#tw-hud button:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+#tw-hud button.tw-on {
+  background: rgba(255, 224, 160, 0.22);
+  color: #ffe8b8;
+}
+
+#tw-hud .tw-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+#tw-hud input[type="range"] {
+  width: 54px;
+  height: 3px;
+  accent-color: #f3d299;
+  cursor: pointer;
+}
+
+/* Zen Mode: hide Google Docs chrome for pure distraction-free sheet */
+body.tw-zen-mode #docs-chrome,
+body.tw-zen-mode #docs-ruler-container,
+body.tw-zen-mode .left-sidebar-container,
+body.tw-zen-mode .docs-companion-app-switcher-container,
+body.tw-zen-mode .companion-collapser-button-container,
+body.tw-zen-mode .kix-appview-editor-container > .docs-explore-widget {
+  display: none !important;
+}
+
+body.tw-zen-mode #docs-editor-container {
+  height: 100vh !important;
+  top: 0 !important;
+}
+
+body.tw-zen-mode .kix-appview-editor {
+  height: 100vh !important;
+  background-color: #eef0f4 !important;
+}

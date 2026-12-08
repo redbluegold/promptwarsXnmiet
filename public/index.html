@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StudyOS — Personal Academic Command Center</title>
+
+  <!-- Typography: Inter & JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet"
+  />
+
+  <!-- External Libraries (CDN) -->
+  <script src="https://cdn.jsdelivr.net/npm/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Slim Glassmorphic Sticky Navbar (fades in after scrolling past hero) -->
+  <header id="sticky-nav" class="sticky-nav" aria-label="Primary navigation">
+    <div class="nav-inner">
+      <a href="#hero" class="nav-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>StudyOS</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#weekly-overview" class="nav-link" data-section="weekly-overview">Weekly Overview</a>
+        <a href="#knowledge-graph" class="nav-link" data-section="knowledge-graph">Knowledge Graph</a>
+        <a href="#study-flow" class="nav-link" data-section="study-flow">Study Flow</a>
+        <a href="#gap-finder" class="nav-link" data-section="gap-finder">Gap Finder</a>
+        <a href="#compare" class="nav-link" data-section="compare">Compare</a>
+      </nav>
+      <button type="button" id="nav-add-btn" class="add-trigger-btn nav-add-btn" aria-haspopup="dialog">+ Add</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- 1. Full-Screen Welcome Hero -->
+    <section id="hero" class="hero-section">
+      <div class="hero-content">
+        <div class="hero-eyebrow" id="hero-program">B.Tech Computer Science &amp; Engineering • Semester 1</div>
+
+        <h1 class="hero-title">
+          Welcome back,
+          <span class="name-edit-wrapper">
+            <button
+              type="button"
+              id="student-name-btn"
+              class="student-name-btn"
+              title="Click to edit your name"
+              aria-label="Edit student name"
+            >
+              <span id="student-name-display">Kanak</span>
+              <svg class="edit-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
+            </button>
+            <input
+              type="text"
+              id="student-name-input"
+              class="student-name-input hidden"
+              maxlength="28"
+              aria-label="Student name"
+            />
+          </span>
+        </h1>
+
+        <div class="status-pill" id="hero-status-pill" role="status" aria-live="polite">
+          <span class="status-pulse" aria-hidden="true"></span>
+          <span id="hero-status-text">Scanning academic graph...</span>
+        </div>
+
+        <nav class="hero-jump-pills" aria-label="Quick section jump">
+          <a href="#weekly-overview" class="jump-pill">Weekly Overview</a>
+          <a href="#knowledge-graph" class="jump-pill">Knowledge Graph</a>
+          <a href="#study-flow" class="jump-pill">Study Flow</a>
+          <a href="#gap-finder" class="jump-pill">Gap Finder</a>
+          <a href="#compare" class="jump-pill">Compare</a>
+          <button type="button" id="hero-add-btn" class="jump-pill add-trigger-btn hero-add-btn" aria-haspopup="dialog">+ Add</button>
+        </nav>
+      </div>
+
+      <a href="#weekly-overview" class="scroll-cue" aria-label="Scroll to Weekly Overview">
+        <span>Scroll Command Center</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M12 5v14M5 12l7 7 7-7" />
+        </svg>
+      </a>
+    </section>
+
+    <!-- 2. Weekly Overview (First Scroll Section) -->
+    <section id="weekly-overview" class="command-section">
+      <div class="section-container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker">01 • Schedule &amp; Urgency</span>
+            <h2 class="section-title">Weekly Overview</h2>
+            <p class="section-subtitle">
+              Balanced view of lectures, auto-prioritized revision blocks for weak topics, and upcoming evaluations.
+            </p>
+          </div>
+
+          <div class="overview-header-controls">
+            <div id="week-nav-group" class="week-nav-group" aria-label="Week navigation">
+              <span id="week-range-label" class="week-range-label"></span>
+              <div class="week-nav-buttons">
+                <button type="button" id="week-prev-btn" class="week-nav-btn" aria-label="Previous week">&lt; Prev</button>
+                <button type="button" id="week-today-btn" class="week-nav-btn">Today</button>
+                <button type="button" id="week-next-btn" class="week-nav-btn" aria-label="Next week">Next &gt;</button>
+              </div>
+            </div>
+
+            <div class="segmented-control" role="tablist" aria-label="Calendar view mode">
+              <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-view="weekly">Weekly</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-view="monthly">Monthly</button>
+            </div>
+
+            <button
+              type="button"
+              id="deadlines-toggle-btn"
+              class="deadlines-toggle-btn"
+              aria-expanded="false"
+              aria-controls="deadlines-push-panel"
+            >
+              <span class="status-dot dot-red" aria-hidden="true"></span>
+              <span>Deadlines</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Smart Planner Control Bar -->
+        <div id="smart-planner-bar" class="smart-planner-bar">
+          <div class="planner-left">
+            <span class="planner-title">
+              <span class="status-dot dot-cyan" aria-hidden="true"></span>
+              Smart Planner
+            </span>
+            <span id="planner-status-text" class="planner-status-text">Ready to optimize weekly focus slots</span>
+          </div>
+          <div class="planner-actions">
+            <button type="button" id="auto-plan-btn" class="planner-btn planner-btn-primary">
+              Auto-Plan Week
+            </button>
+            <button
+              type="button"
+              id="cram-mode-toggle"
+              class="planner-btn cram-toggle-btn"
+              aria-pressed="false"
+            >
+              <span class="status-dot dot-red" aria-hidden="true"></span>
+              Cram Mode (72h Triage)
+            </button>
+            <button type="button" id="clear-plan-btn" class="planner-btn">
+              Clear Auto-Planned
+            </button>
+          </div>
+        </div>
+
+        <!-- Cram Mode "Focus Only On These" Banner -->
+        <div id="cram-focus-banner" class="cram-focus-banner hidden" role="region" aria-label="72h Triage Focus">
+          <div class="cram-banner-head">
+            <span class="status-dot dot-red" aria-hidden="true"></span>
+            <span class="cram-banner-title">Focus Only On These (Next 72h)</span>
+          </div>
+          <div id="cram-focus-list" class="cram-focus-list"></div>
+        </div>
+
+        <!-- Pinned Top 3 Nearest Deadlines Strip (shown in Weekly view) -->
+        <div id="pinned-deadlines-strip" class="pinned-deadlines-strip">
+          <div class="pinned-label">
+            <span class="pinned-dot" aria-hidden="true"></span>
+            <span>Nearest Deadlines</span>
+          </div>
+          <div id="pinned-deadlines-list" class="pinned-deadlines-list"></div>
+        </div>
+
+        <!-- Calendar + Collapsible Right-Side Push Panel for Deadlines -->
+        <div id="overview-workspace" class="overview-workspace">
+          <div id="calendar-main-area" class="calendar-main-area">
+            <!-- Weekly View -->
+            <div id="view-weekly" class="overview-panel active">
+              <div class="category-legend" id="weekly-legend" aria-label="Filter schedule categories">
+                <button type="button" class="legend-chip active" data-cat="lecture">
+                  <span class="legend-swatch swatch-lecture"></span>
+                  <span>Lectures &amp; Classes</span>
+                </button>
+                <button type="button" class="legend-chip active" data-cat="deadline">
+                  <span class="legend-swatch swatch-deadline"></span>
+                  <span>Deadlines &amp; Exams</span>
+                </button>
+                <button type="button" class="legend-chip active" data-cat="study">
+                  <span class="legend-swatch swatch-study"></span>
+                  <span>Priority Study Blocks</span>
+                </button>
+                <button type="button" class="legend-chip active" data-cat="extracurricular">
+                  <span class="legend-swatch swatch-extracurricular"></span>
+                  <span>Extracurriculars</span>
+                </button>
+              </div>
+
+              <div id="weekly-grid" class="weekly-grid"></div>
+            </div>
+
+            <!-- Monthly View -->
+            <div id="view-monthly" class="overview-panel hidden">
+              <div class="monthly-toolbar">
+                <div class="monthly-title-group">
+                  <h3 id="monthly-heading" class="monthly-heading">December 2026</h3>
+                  <span class="monthly-hint">30-Day Academic Horizon</span>
+                </div>
+                <div class="monthly-legend">
+                  <span class="m-badge"><span class="status-dot dot-red"></span>Exam Window</span>
+                  <span class="m-badge"><span class="status-dot dot-cyan"></span>Submission</span>
+                  <span class="m-badge"><span class="status-dot dot-amber"></span>Heavy Week</span>
+                  <span class="m-badge"><span class="status-dot dot-zinc"></span>Club / Sport</span>
+                </div>
+              </div>
+              <div id="monthly-grid" class="monthly-grid"></div>
+            </div>
+          </div>
+
+          <!-- Right-Side Push Panel for Deadlines -->
+          <aside id="deadlines-push-panel" class="deadlines-push-panel" aria-label="Direct Deadlines">
+            <div class="push-panel-header">
+              <div class="push-panel-title-group">
+                <span class="status-dot dot-red" aria-hidden="true"></span>
+                <h3 class="push-panel-title">Deadlines</h3>
+              </div>
+              <button
+                type="button"
+                id="close-deadlines-panel-btn"
+                class="push-panel-close-btn"
+                aria-label="Close deadlines panel"
+              >&times;</button>
+            </div>
+            <div id="deadlines-list" class="deadlines-list"></div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Knowledge Graph & Study Flow Studio (Second Scroll Section) -->
+    <section id="studio" class="command-section">
+      <div class="section-container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker">02 • Dependency Architecture</span>
+            <h2 class="section-title">Knowledge Graph &amp; Study Flow Studio</h2>
+            <p class="section-subtitle">
+              Trace cross-subject prerequisite chains in the interactive DAG, or generate a subject-specific revision sequence.
+            </p>
+          </div>
+          <div class="mastery-key">
+            <span class="key-item"><i class="dot dot-red"></i>Critical (&lt;65%)</span>
+            <span class="key-item"><i class="dot dot-amber"></i>Shaky (65–79%)</span>
+            <span class="key-item"><i class="dot dot-green"></i>Mastered (80%+)</span>
+            <span class="key-item"><i class="dot dot-violet"></i>Extracurriculars</span>
+          </div>
+        </div>
+
+        <div id="studio-split" class="studio-split">
+          <!-- Left Panel (60%): Visual Knowledge Graph -->
+          <article id="knowledge-graph" class="studio-panel panel-graph">
+            <div class="panel-header">
+              <div class="panel-title-group">
+                <h3 class="panel-title">Visual Knowledge Graph</h3>
+                <span class="panel-badge">Cross-Subject DAG</span>
+              </div>
+              <div class="panel-actions">
+                <button type="button" class="expand-btn" data-target="graph" aria-expanded="false">
+                  Expand
+                </button>
+              </div>
+            </div>
+
+            <div id="graph-filters" class="graph-filters" aria-label="Filter graph subjects and extracurriculars"></div>
+
+            <div class="graph-canvas-wrap">
+              <div id="vis-network-container" class="vis-network-container" aria-label="Interactive Knowledge Graph"></div>
+              <div class="graph-hint" id="graph-hint">Click any node to highlight its prerequisite chain</div>
+              <div class="graph-zoom-controls" id="graph-zoom-controls" aria-label="Graph zoom controls">
+                <button type="button" id="zoom-out-btn" class="zoom-btn" title="Zoom out" aria-label="Zoom out">-</button>
+                <span id="graph-zoom-readout" class="zoom-readout" aria-live="polite">100%</span>
+                <button type="button" id="zoom-in-btn" class="zoom-btn" title="Zoom in" aria-label="Zoom in">+</button>
+                <span class="zoom-divider" aria-hidden="true"></span>
+                <button type="button" id="reset-graph-btn" class="zoom-btn zoom-reset-btn" title="Reset selection and fit graph">Reset View</button>
+              </div>
+            </div>
+
+            <div class="graph-info-bar" id="graph-info-bar">
+              <div class="info-empty">
+                Select a topic node above to inspect its mastery score, subject, and prerequisite chain.
+              </div>
+            </div>
+          </article>
+
+          <!-- Right Panel (40%): Mermaid Study Flow -->
+          <article id="study-flow" class="studio-panel panel-flow">
+            <div class="panel-header">
+              <div class="panel-title-group">
+                <h3 class="panel-title">Mermaid Study Flow</h3>
+                <span class="panel-badge">Revision Sequence</span>
+              </div>
+              <div class="panel-actions">
+                <button type="button" class="expand-btn" data-target="flow" aria-expanded="false">
+                  Expand
+                </button>
+              </div>
+            </div>
+
+            <div class="flow-controls">
+              <label for="flow-subject-select" class="select-label">Subject Roadmap</label>
+              <select id="flow-subject-select" class="frost-select"></select>
+            </div>
+
+            <div id="flow-priority-banner" class="flow-priority-banner"></div>
+
+            <div class="mermaid-wrap">
+              <div id="mermaid-output" class="mermaid-output"></div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Gap Finder (Third Scroll Section) -->
+    <section id="gap-finder" class="command-section">
+      <div class="section-container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker">03 • Root-Cause Diagnostics</span>
+            <h2 class="section-title">Gap Finder</h2>
+            <p class="section-subtitle">
+              Topics scoring below 65% or resting on fragile foundations (&lt;65% prerequisite), sorted by diagnostic severity.
+            </p>
+          </div>
+          <div id="gap-summary-badge" class="gap-summary-badge"></div>
+        </div>
+
+        <div id="gap-cards-list" class="gap-cards-list"></div>
+      </div>
+    </section>
+
+    <!-- 5. Side-by-Side Comparison (Fourth Scroll Section) -->
+    <section id="compare" class="command-section">
+      <div class="section-container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker">04 • Subject Benchmarking</span>
+            <h2 class="section-title">Side-by-Side Comparison</h2>
+            <p class="section-subtitle">
+              Contrast mastery velocity, critical gap exposure, and topic-level readiness across any two courses.
+            </p>
+          </div>
+        </div>
+
+        <div class="compare-grid">
+          <div class="compare-panel" id="compare-left">
+            <div class="compare-header">
+              <label for="compare-select-left" class="select-label">Left Subject</label>
+              <select id="compare-select-left" class="frost-select"></select>
+            </div>
+            <div id="compare-body-left" class="compare-body"></div>
+          </div>
+
+          <div class="compare-panel" id="compare-right">
+            <div class="compare-header">
+              <label for="compare-select-right" class="select-label">Right Subject</label>
+              <select id="compare-select-right" class="frost-select"></select>
+            </div>
+            <div id="compare-body-right" class="compare-body"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="section-container footer-inner">
+      <span>StudyOS • Academic Command Center</span>
+      <span>Data stored cleanly in <code>data.js</code> • Additions &amp; plans saved locally</span>
+    </div>
+  </footer>
+
+  <!-- "+ Add" Manual Entry Modal -->
+  <div id="add-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="add-modal-title">
+    <div id="add-modal" class="add-modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="add-modal-title" class="modal-title">Add to StudyOS</h3>
+          <p class="modal-subtitle">Entries merge into your local workspace and update all views immediately.</p>
+        </div>
+        <button type="button" id="close-add-modal-btn" class="modal-close-btn" aria-label="Close modal">&times;</button>
+      </div>
+
+      <div class="modal-tabs" role="tablist" aria-label="Entry type">
+        <button type="button" class="modal-tab active" role="tab" aria-selected="true" data-tab="topic">Topic / Score</button>
+        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-tab="deadline">Deadline / Exam</button>
+        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-tab="schedule">Class / Extracurricular</button>
+      </div>
+
+      <div id="modal-error" class="modal-error hidden" role="alert"></div>
+
+      <!-- Tab 1: Topic / Score -->
+      <form id="form-add-topic" class="modal-form" data-tab-panel="topic" novalidate>
+        <div class="form-field">
+          <label for="add-topic-subject" class="form-label">Subject</label>
+          <select id="add-topic-subject" class="frost-select"></select>
+        </div>
+
+        <div id="new-subject-fields" class="form-row-2 hidden">
+          <div class="form-field">
+            <label for="add-new-subject-code" class="form-label">Subject Code</label>
+            <input type="text" id="add-new-subject-code" class="frost-input" placeholder="e.g. PH101" maxlength="12" />
+          </div>
+          <div class="form-field">
+            <label for="add-new-subject-name" class="form-label">Subject Name</label>
+            <input type="text" id="add-new-subject-name" class="frost-input" placeholder="e.g. Engineering Physics" maxlength="60" />
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="add-topic-name" class="form-label">Topic Name</label>
+          <input type="text" id="add-topic-name" class="frost-input" placeholder="e.g. Fourier Transforms" maxlength="64" required />
+        </div>
+
+        <div class="form-field">
+          <label for="add-topic-prereq" class="form-label">Prerequisite Topic (Optional)</label>
+          <select id="add-topic-prereq" class="frost-select"></select>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <div class="form-label-row">
+              <label for="add-topic-score" class="form-label">Current Mastery</label>
+              <span id="add-topic-score-val" class="mono-readout">55%</span>
+            </div>
+            <input type="range" id="add-topic-score" class="frost-range" min="0" max="100" value="55" />
+          </div>
+
+          <div class="form-field">
+            <label for="add-topic-days" class="form-label">Days to Exam</label>
+            <input type="number" id="add-topic-days" class="frost-input" min="1" max="180" value="5" />
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="ghost-btn modal-cancel-btn">Cancel</button>
+          <button type="submit" class="planner-btn planner-btn-primary">Save Topic</button>
+        </div>
+      </form>
+
+      <!-- Tab 2: Deadline / Exam -->
+      <form id="form-add-deadline" class="modal-form hidden" data-tab-panel="deadline" novalidate>
+        <div class="form-field">
+          <label for="add-dl-title" class="form-label">Title</label>
+          <input type="text" id="add-dl-title" class="frost-input" placeholder="e.g. Calculus Quiz 3" maxlength="80" required />
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="add-dl-subject" class="form-label">Subject</label>
+            <select id="add-dl-subject" class="frost-select"></select>
+          </div>
+          <div class="form-field">
+            <label for="add-dl-type" class="form-label">Type</label>
+            <select id="add-dl-type" class="frost-select">
+              <option value="Exam">Exam</option>
+              <option value="Assignment">Assignment</option>
+              <option value="Lab">Lab</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="add-dl-date" class="form-label">Due Date</label>
+          <input type="date" id="add-dl-date" class="frost-input" required />
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="ghost-btn modal-cancel-btn">Cancel</button>
+          <button type="submit" class="planner-btn planner-btn-primary">Save Deadline</button>
+        </div>
+      </form>
+
+      <!-- Tab 3: Class / Extracurricular -->
+      <form id="form-add-schedule" class="modal-form hidden" data-tab-panel="schedule" novalidate>
+        <div class="form-field">
+          <label for="add-sched-title" class="form-label">Title</label>
+          <input type="text" id="add-sched-title" class="frost-input" placeholder="e.g. Robotics Club Workshop" maxlength="70" required />
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="add-sched-category" class="form-label">Category</label>
+            <select id="add-sched-category" class="frost-select">
+              <option value="lecture">Lecture</option>
+              <option value="extracurricular">Extracurricular</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="add-sched-day" class="form-label">Day of Week</label>
+            <select id="add-sched-day" class="frost-select">
+              <option value="mon">Monday</option>
+              <option value="tue">Tuesday</option>
+              <option value="wed">Wednesday</option>
+              <option value="thu">Thursday</option>
+              <option value="fri">Friday</option>
+              <option value="sat">Saturday</option>
+              <option value="sun">Sunday</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="add-sched-start" class="form-label">Start Time</label>
+            <input type="time" id="add-sched-start" class="frost-input" value="16:00" required />
+          </div>
+          <div class="form-field">
+            <label for="add-sched-end" class="form-label">End Time</label>
+            <input type="time" id="add-sched-end" class="frost-input" value="17:00" required />
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="ghost-btn modal-cancel-btn">Cancel</button>
+          <button type="submit" class="planner-btn planner-btn-primary">Save Event</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
