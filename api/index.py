@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
 import re
@@ -13,8 +14,9 @@ from uuid import uuid4
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -25,8 +27,11 @@ load_dotenv()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 GEMINI_MODEL = "gemini-2.5-flash"
 IST = timezone(timedelta(hours=5, minutes=30))
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+ALLOWED_MIME_TYPES = {"application/pdf", "image/png", "image/jpeg", "image/webp"}
 
 pool: ConnectionPool | None = None
+http_client = httpx.Client(timeout=15.0)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS study_subjects (
@@ -75,6 +80,10 @@ CREATE TABLE IF NOT EXISTS study_preferences (
     value JSONB NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_study_topics_subject_id ON study_topics(subject_id);
+CREATE INDEX IF NOT EXISTS idx_study_deadlines_due_date ON study_deadlines(due_date);
+CREATE INDEX IF NOT EXISTS idx_study_schedule_day_key ON study_schedule_items(day_key);
 """
 
 
@@ -108,17 +117,29 @@ async def lifespan(_app: FastAPI):
         if pool is not None:
             pool.close()
             pool = None
+        http_client.close()
 
 
 app = FastAPI(title="StudyOS API", version="1.0.0", lifespan=lifespan)
 
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Attach baseline HTTP security headers to all API responses."""
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +293,7 @@ def call_gemini_json(
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            resp = httpx.post(url, params=params, headers=headers, json=body, timeout=15.0)
+            resp = http_client.post(url, params=params, headers=headers, json=body, timeout=15.0)
         except httpx.TimeoutException as exc:
             last_error = f"Timeout on {model}: {exc}"
             continue
@@ -639,7 +660,7 @@ def send_telegram_reply(chat_id: int | None, text: str) -> None:
     if not token or chat_id is None:
         return
     try:
-        httpx.post(
+        http_client.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"},
             timeout=5.0,
@@ -689,7 +710,7 @@ def _download_telegram_file(file_id: str) -> bytes:
     if not token:
         raise ValueError("TELEGRAM_BOT_TOKEN is missing")
 
-    meta_resp = httpx.get(
+    meta_resp = http_client.get(
         f"https://api.telegram.org/bot{token}/getFile",
         params={"file_id": file_id},
         timeout=10.0,
@@ -697,7 +718,7 @@ def _download_telegram_file(file_id: str) -> bytes:
     meta_resp.raise_for_status()
     file_path = meta_resp.json()["result"]["file_path"]
 
-    dl_resp = httpx.get(
+    dl_resp = http_client.get(
         f"https://api.telegram.org/file/bot{token}/{file_path}",
         timeout=20.0,
     )
@@ -723,8 +744,17 @@ def _resolve_subject_id(conn: Any, subject_hint: str | None) -> str | None:
 
 
 @app.post("/api/telegram")
-def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
+def telegram_webhook(
+    payload: dict[str, Any],
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+) -> dict[str, bool]:
     """Handle /today, /start, PDF/photo timetable uploads, and text deadline parsing."""
+    expected_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    if expected_secret:
+        if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+            x_telegram_bot_api_secret_token, expected_secret
+        ):
+            raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret.")
     message = payload.get("message") or payload.get("edited_message") or {}
     text = (message.get("text") or "").strip()
     caption = (message.get("caption") or "").strip()
@@ -960,9 +990,11 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
 @app.post("/api/parse-timetable")
 async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
     """Extract class/lecture schedule items from an uploaded timetable PDF or image via Gemini."""
-    file_bytes = await file.read()
+    file_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds 10 MB limit.")
 
     mime_type = (file.content_type or "").strip().lower()
     if not mime_type or mime_type == "application/octet-stream":
@@ -973,8 +1005,14 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
             mime_type = "image/png"
         elif filename.endswith(".webp"):
             mime_type = "image/webp"
-        else:
+        elif filename.endswith((".jpg", ".jpeg")):
             mime_type = "image/jpeg"
+
+    if mime_type not in ALLOWED_MIME_TYPES:
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported file type. Upload a PDF, PNG, JPG, or WEBP file.",
+        )
 
     prompt = (
         "Extract every class, lecture, lab, or tutorial session from this timetable. "

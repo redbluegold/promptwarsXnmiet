@@ -2585,7 +2585,8 @@
 
   let lastServerStateSnapshot = "";
 
-  async function syncFromBackend() {
+  async function syncFromBackend(force = false) {
+    if (document.hidden && !force) return;
     try {
       const res = await fetch("/api/state");
       if (!res.ok) return;
@@ -2680,7 +2681,12 @@
     initCompare();
     initAddModal();
     initResetButton();
-    syncFromBackend();
-    setInterval(syncFromBackend, 4000);
+    syncFromBackend(true);
+    setInterval(() => syncFromBackend(false), 4000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        syncFromBackend(true);
+      }
+    });
   });
 })();
