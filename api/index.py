@@ -699,7 +699,14 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
         send_telegram_reply(chat_id, "\n".join(lines))
         return {"ok": True}
 
-    # 2. Ignore other slash bot commands (e.g. /start)
+    # 2. Handle /start and ignore any other slash bot commands
+    if text.lower().startswith("/start"):
+        send_telegram_reply(
+            chat_id,
+            "👋 StudyOS Bot connected! Forward any deadline or send /today.",
+        )
+        return {"ok": True}
+
     if text.startswith("/"):
         return {"ok": True}
 
@@ -712,33 +719,35 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
         client = get_gemini_client()
         prompt = (
             f"Today's date in IST is {today_ist.isoformat()} ({now_ist.strftime('%A')}). "
-            "Extract the task/deadline from this student message. "
-            'Return ONLY valid JSON with exact keys: "title" (concise string), '
-            '"subject" (subject name/code or "General"), and "due_date" ("YYYY-MM-DD"). '
-            "Resolve relative dates like 'this Friday' or 'tomorrow' using today's IST date.\n\n"
+            "Extract the academic deadline/event from this student message and return ONLY strict JSON "
+            'with exact keys "title", "subject", and "due_date":\n'
+            '- "title": A short, clean 2–5 word title (e.g., "Electrical Class Test" instead of '
+            '"electrical mam is going to conduct a class test on 18th december").\n'
+            '- "subject": The inferred subject name (e.g., "Electrical Engineering", "AI Lab", "Maths" '
+            '— NEVER "Telegram", use "General" only if completely unclear).\n'
+            '- "due_date": The exact date in "YYYY-MM-DD" format resolved relative to today\'s IST date.\n\n'
             f"MESSAGE:\n{text}"
         )
         response = client.models.generate_content(
             model=GEMINI_MODEL,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
+            config={"response_mime_type": "application/json", "temperature": 0.1},
         )
         parsed = _parse_gemini_json(response.text or "{}")
+        if isinstance(parsed, list) and parsed:
+            parsed = parsed[0]
         if isinstance(parsed, dict):
             raw_title = str(parsed.get("title") or "").strip()
             raw_subj = str(parsed.get("subject") or "").strip()
             raw_date = str(parsed.get("due_date") or "").strip()
             if raw_title:
                 title = raw_title[:120]
-            if raw_subj and raw_subj.lower() != "general":
+            if raw_subj and raw_subj.lower() not in {"general", "telegram"}:
                 subject_hint = raw_subj
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
                 due_date = raw_date
-    except Exception:
-        pass
+    except Exception as e:
+        print("GEMINI ERROR:", repr(e))
 
     if not title or not due_date:
         fb_title, fb_subj, fb_date = _basic_parse_telegram_deadline(text, today_ist)
