@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 from contextlib import asynccontextmanager
+from datetime import date, timedelta
 from typing import Any
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -163,6 +166,22 @@ class ScheduleItemIn(BaseModel):
 
 class PreferenceIn(BaseModel):
     value: Any
+
+
+class ScoreSyncItem(BaseModel):
+    subject: str
+    topic: str
+    score: int = Field(ge=0, le=100)
+    days_to_exam: int | None = Field(default=None, ge=1)
+
+
+class SyncScoresIn(BaseModel):
+    scores: list[ScoreSyncItem]
+
+
+def _slugify(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+    return cleaned[:40] or "item"
 
 
 # ---------------------------------------------------------------------------
@@ -370,3 +389,162 @@ def save_preference(key: str, payload: PreferenceIn) -> dict[str, Any]:
         ).fetchone()
         conn.commit()
     return row
+
+
+@app.post("/api/sync-scores")
+def sync_scores(payload: SyncScoresIn) -> dict[str, Any]:
+    """Upsert synced topic mastery scores (and missing subjects) into Neon Postgres."""
+    db = get_pool()
+    synced_count = 0
+
+    with db.connection() as conn:
+        for item in payload.scores:
+            subj_label = item.subject.strip()
+            topic_label = item.topic.strip()
+            if not subj_label or not topic_label:
+                continue
+
+            existing_subj = conn.execute(
+                """
+                SELECT id FROM study_subjects
+                WHERE LOWER(id) = LOWER(%s)
+                   OR LOWER(code) = LOWER(%s)
+                   OR LOWER(short_name) = LOWER(%s)
+                   OR LOWER(name) = LOWER(%s)
+                LIMIT 1
+                """,
+                (subj_label, subj_label, subj_label, subj_label),
+            ).fetchone()
+
+            if existing_subj:
+                subject_id = existing_subj["id"]
+            else:
+                subject_id = f"subj_{_slugify(subj_label)}"
+                code = re.sub(r"[^A-Za-z0-9]", "", subj_label)[:8].upper() or "EXT"
+                conn.execute(
+                    """
+                    INSERT INTO study_subjects (id, code, name, short_name)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    (subject_id, code, subj_label, subj_label[:20]),
+                )
+
+            existing_topic = conn.execute(
+                """
+                SELECT id FROM study_topics
+                WHERE subject_id = %s AND LOWER(name) = LOWER(%s)
+                LIMIT 1
+                """,
+                (subject_id, topic_label),
+            ).fetchone()
+
+            topic_id = (
+                existing_topic["id"]
+                if existing_topic
+                else f"topic_{_slugify(subject_id)}_{_slugify(topic_label)}"
+            )
+
+            conn.execute(
+                """
+                INSERT INTO study_topics (id, subject_id, name, score, days_to_exam, summary)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    score = EXCLUDED.score,
+                    days_to_exam = COALESCE(EXCLUDED.days_to_exam, study_topics.days_to_exam)
+                """,
+                (
+                    topic_id,
+                    subject_id,
+                    topic_label,
+                    item.score,
+                    item.days_to_exam,
+                    "Synced via Chrome Extension",
+                ),
+            )
+            synced_count += 1
+
+        conn.commit()
+
+    return {"status": "synced", "count": synced_count}
+
+
+@app.post("/api/telegram")
+def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
+    """Parse forwarded Telegram messages into study_deadlines entries."""
+    message = payload.get("message") or payload.get("edited_message") or {}
+    text = (message.get("text") or "").strip()
+    if not text:
+        return {"ok": True}
+
+    default_due = (date.today() + timedelta(days=3)).isoformat()
+    due_date = default_due
+    subject_id: str | None = None
+    title = text
+
+    # Format 1: "Deadline: <title> | <subject> | <YYYY-MM-DD>"
+    stripped = re.sub(r"^deadline\s*:\s*", "", text, flags=re.IGNORECASE).strip()
+    if "|" in stripped:
+        parts = [p.strip() for p in stripped.split("|") if p.strip()]
+        if parts:
+            title = parts[0]
+        if len(parts) >= 2:
+            subject_hint = parts[1]
+            date_in_part = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", parts[1])
+            if date_in_part and len(parts) == 2:
+                due_date = date_in_part.group(1)
+            else:
+                subject_id = subject_hint
+        if len(parts) >= 3:
+            date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", parts[2])
+            if date_match:
+                due_date = date_match.group(1)
+    else:
+        # Format 2: Any text containing a YYYY-MM-DD date
+        date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", stripped)
+        if date_match:
+            due_date = date_match.group(1)
+            cleaned_title = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", stripped).strip(" -|:,")
+            if cleaned_title:
+                title = cleaned_title
+        else:
+            title = stripped
+
+    title = title[:120] or "Telegram Task"
+
+    db = get_pool()
+    with db.connection() as conn:
+        resolved_subject_id: str | None = None
+        if subject_id:
+            row = conn.execute(
+                """
+                SELECT id FROM study_subjects
+                WHERE LOWER(id) = LOWER(%s)
+                   OR LOWER(code) = LOWER(%s)
+                   OR LOWER(short_name) = LOWER(%s)
+                   OR LOWER(name) = LOWER(%s)
+                LIMIT 1
+                """,
+                (subject_id, subject_id, subject_id, subject_id),
+            ).fetchone()
+            resolved_subject_id = row["id"] if row else None
+
+        conn.execute(
+            """
+            INSERT INTO study_deadlines (id, title, subject_id, due_date, time_label, type, weight, completed)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                f"dl_tg_{uuid4().hex[:8]}",
+                title,
+                resolved_subject_id,
+                due_date,
+                "11:59 PM",
+                "Telegram",
+                "Telegram",
+                False,
+            ),
+        )
+        conn.commit()
+
+    return {"ok": True}

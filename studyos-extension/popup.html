@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StudyOS Sync</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="popup-shell">
+    <header class="popup-header">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <h1>StudyOS Sync</h1>
+      </div>
+      <span class="badge">MV3</span>
+    </header>
+
+    <main class="popup-card">
+      <p class="card-desc">
+        Extracts Subject, Topic, and Mastery % rows from any marks table on the active tab.
+      </p>
+
+      <button type="button" id="sync-btn" class="sync-btn">
+        Sync Scores from Page
+      </button>
+
+      <div id="status-box" class="status-box" role="status" aria-live="polite">
+        <span class="status-dot dot-idle" id="status-dot" aria-hidden="true"></span>
+        <span id="status-text">Ready to scan active tab</span>
+      </div>
+    </main>
+
+    <footer class="popup-footer">
+      <a
+        href="https://promptwarsxnmiet.vercel.app"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="footer-link"
+      >
+        Open StudyOS Dashboard ↗
+      </a>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

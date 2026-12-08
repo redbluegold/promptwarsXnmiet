@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "StudyOS Score Sync",
+  "version": "1.0",
+  "description": "Scrape academic marks tables from your university portal and sync them to StudyOS.",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["https://promptwarsxnmiet.vercel.app/*"],
+  "action": {
+    "default_popup": "popup.html"
+  }
+}

@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NIET ERP — Student Assessment &amp; Marks Portal</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --navy: #1e293b;
+      --accent: #2563eb;
+      --red: #dc2626;
+      --amber: #d97706;
+      --green: #059669;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+    }
+
+    .topbar {
+      background: var(--navy);
+      color: #f8fafc;
+      padding: 14px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .topbar-brand {
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+
+    .topbar-meta {
+      font-size: 12.5px;
+      color: #cbd5e1;
+    }
+
+    .container {
+      max-width: 960px;
+      margin: 36px auto;
+      padding: 0 20px;
+    }
+
+    .student-banner {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 22px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+
+    .student-banner h1 {
+      margin: 0 0 4px;
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    .student-banner p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .semester-pill {
+      align-self: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      padding: 5px 12px;
+      border-radius: 999px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    .card-header {
+      padding: 16px 22px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .card-header h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .card-header span {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    thead th {
+      text-align: left;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      background: #f1f5f9;
+      padding: 11px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    tbody td {
+      padding: 13px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover {
+      background: #f8fafc;
+    }
+
+    .score-pill {
+      display: inline-block;
+      font-weight: 600;
+      font-size: 12.5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+    }
+
+    .score-low {
+      color: var(--red);
+      background: #fef2f2;
+    }
+
+    .score-mid {
+      color: var(--amber);
+      background: #fffbeb;
+    }
+
+    .score-high {
+      color: var(--green);
+      background: #ecfdf5;
+    }
+
+    .hint-note {
+      margin-top: 16px;
+      font-size: 12.5px;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">University Academic ERP • Assessment Portal</div>
+    <div class="topbar-meta">B.Tech AI &amp; Data Science • Semester 1</div>
+  </header>
+
+  <main class="container">
+    <section class="student-banner">
+      <div>
+        <h1>Kanak • Roll No. 26AI041</h1>
+        <p>Internal Assessment &amp; Unit Test Topic Breakdown — Fall 2026</p>
+      </div>
+      <div class="semester-pill">Published: Dec 2026</div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>Unit Test &amp; Lab Evaluation Marks</h2>
+        <span>Click the StudyOS Chrome Extension to sync these scores</span>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Subject</th>
+            <th>Topic</th>
+            <th>Score</th>
+            <th>Days to Exam</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Linear Algebra &amp; Calculus</td>
+            <td>Matrices &amp; Determinants</td>
+            <td><span class="score-pill score-low">38%</span></td>
+            <td>2 days</td>
+          </tr>
+          <tr>
+            <td>Fundamentals of C Programming</td>
+            <td>C Pointers</td>
+            <td><span class="score-pill score-low">45%</span></td>
+            <td>4 days</td>
+          </tr>
+          <tr>
+            <td>Linear Algebra &amp; Calculus</td>
+            <td>Eigenvalues &amp; Eigenvectors</td>
+            <td><span class="score-pill score-low">52%</span></td>
+            <td>2 days</td>
+          </tr>
+          <tr>
+            <td>Basic Electrical Engineering</td>
+            <td>AC Circuits &amp; Phasors</td>
+            <td><span class="score-pill score-mid">66%</span></td>
+            <td>6 days</td>
+          </tr>
+          <tr>
+            <td>Fundamentals of C Programming</td>
+            <td>Dynamic Memory (malloc/free)</td>
+            <td><span class="score-pill score-mid">71%</span></td>
+            <td>5 days</td>
+          </tr>
+          <tr>
+            <td>Modern Engineering Chemistry</td>
+            <td>Molecular Orbital Theory</td>
+            <td><span class="score-pill score-high">89%</span></td>
+            <td>9 days</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <p class="hint-note">
+      Demo Portal for StudyOS Score Sync Chrome Extension • POST /api/sync-scores
+    </p>
+  </main>
+</body>
+</html>
