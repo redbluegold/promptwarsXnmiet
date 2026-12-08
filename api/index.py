@@ -212,29 +212,42 @@ def _slugify(value: str) -> str:
 
 
 def _parse_gemini_json(text: str) -> Any:
-    """Parse strict JSON from Gemini output, stripping optional markdown fences."""
+    """Extract and parse raw JSON object or array from Gemini text output."""
     cleaned = (text or "").strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    obj_start = cleaned.find("{")
+    obj_end = cleaned.rfind("}")
+    arr_start = cleaned.find("[")
+    arr_end = cleaned.rfind("]")
+
+    # Extract array if '[' precedes '{' (e.g., sync-scores / parse-timetable), else extract object '{...}'
+    if arr_start != -1 and arr_end > arr_start and (obj_start == -1 or arr_start < obj_start):
+        return json.loads(cleaned[arr_start : arr_end + 1])
+    if obj_start != -1 and obj_end > obj_start:
+        return json.loads(cleaned[obj_start : obj_end + 1])
     return json.loads(cleaned)
 
 
 def call_gemini_json(prompt: str, inline_part: dict[str, str] | None = None) -> Any:
-    """Call Gemini REST API directly via httpx with automatic 404 model fallback."""
+    """Call Gemini REST API with minimal payload, 404 model fallback, and exact error surfacing."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("GEMINI_API_KEY is missing")
 
+    suffix = (
+        "\n\nReturn ONLY a raw valid JSON array with no markdown or extra text."
+        if "JSON array" in prompt
+        else "\n\nReturn ONLY a raw valid JSON object with no markdown or extra text."
+    )
     parts: list[dict[str, Any]] = []
     if inline_part is not None:
         parts.append({"inline_data": inline_part})
-    parts.append({"text": prompt})
+    parts.append({"text": prompt + suffix})
 
-    body = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {"responseMimeType": "application/json"},
-    }
+    body = {"contents": [{"parts": parts}]}
     headers = {"Content-Type": "application/json"}
     params = {"key": api_key}
 
@@ -247,16 +260,19 @@ def call_gemini_json(prompt: str, inline_part: dict[str, str] | None = None) -> 
             params=params,
             timeout=10.0,
         )
-        models_resp.raise_for_status()
+        if models_resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {models_resp.status_code}: {models_resp.text[:140]}")
         models = models_resp.json().get("models", [])
 
+        excluded = ("image", "tts", "audio", "embedding")
         fallback_name: str | None = None
         any_gen_name: str | None = None
         for m in models:
             methods = m.get("supportedGenerationMethods") or []
             name = str(m.get("name") or "")
-            if "generateContent" in methods and name:
-                if "flash" in name.lower() and fallback_name is None:
+            lower_name = name.lower()
+            if "generateContent" in methods and name and not any(bad in lower_name for bad in excluded):
+                if "flash" in lower_name and fallback_name is None:
                     fallback_name = name
                 if any_gen_name is None:
                     any_gen_name = name
@@ -268,7 +284,9 @@ def call_gemini_json(prompt: str, inline_part: dict[str, str] | None = None) -> 
         retry_url = f"https://generativelanguage.googleapis.com/v1beta/{chosen_model}:generateContent"
         resp = httpx.post(retry_url, params=params, headers=headers, json=body, timeout=15.0)
 
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:140]}")
+
     data = resp.json()
     raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
     return _parse_gemini_json(raw_text)
