@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -14,8 +15,6 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from google import genai
-from google.genai import types
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -212,17 +211,6 @@ def _slugify(value: str) -> str:
     return cleaned[:40] or "item"
 
 
-def get_gemini_client() -> genai.Client:
-    """Return an initialized Gemini API client using GEMINI_API_KEY."""
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=503,
-            detail="GEMINI_API_KEY is not configured.",
-        )
-    return genai.Client(api_key=api_key)
-
-
 def _parse_gemini_json(text: str) -> Any:
     """Parse strict JSON from Gemini output, stripping optional markdown fences."""
     cleaned = (text or "").strip()
@@ -230,6 +218,32 @@ def _parse_gemini_json(text: str) -> Any:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     return json.loads(cleaned)
+
+
+def call_gemini_json(prompt: str, inline_part: dict[str, str] | None = None) -> Any:
+    """Call Gemini 2.5 Flash REST API directly via httpx and return parsed JSON."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY is missing")
+
+    parts: list[dict[str, Any]] = []
+    if inline_part is not None:
+        parts.append({"inline_data": inline_part})
+    parts.append({"text": prompt})
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
+    resp = httpx.post(
+        url,
+        json={
+            "contents": [{"parts": parts}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        },
+        timeout=15.0,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+    return _parse_gemini_json(raw_text)
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +460,6 @@ def sync_scores(payload: SyncScoresIn) -> dict[str, Any]:
     items_to_sync: list[ScoreSyncItem] = list(payload.scores)
 
     if payload.raw_text and payload.raw_text.strip():
-        client = get_gemini_client()
         prompt = (
             "Extract all academic subjects, topics, and test scores/percentages from the following messy webpage text. "
             "Return ONLY a valid JSON array where each element has exact keys: "
@@ -455,15 +468,7 @@ def sync_scores(payload: SyncScoresIn) -> dict[str, Any]:
             f"WEBPAGE TEXT:\n{payload.raw_text.strip()[:15000]}"
         )
         try:
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1,
-                ),
-            )
-            extracted = _parse_gemini_json(response.text or "[]")
+            extracted = call_gemini_json(prompt)
             if isinstance(extracted, list):
                 for entry in extracted:
                     if not isinstance(entry, dict):
@@ -714,26 +719,19 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
     title: str | None = None
     subject_hint: str | None = None
     due_date: str | None = None
+    fallback_note: str | None = None
 
     try:
-        client = get_gemini_client()
         prompt = (
             f"Today's date in IST is {today_ist.isoformat()} ({now_ist.strftime('%A')}). "
             "Extract the academic deadline/event from this student message and return ONLY strict JSON "
             'with exact keys "title", "subject", and "due_date":\n'
-            '- "title": A short, clean 2–5 word title (e.g., "Electrical Class Test" instead of '
-            '"electrical mam is going to conduct a class test on 18th december").\n'
-            '- "subject": The inferred subject name (e.g., "Electrical Engineering", "AI Lab", "Maths" '
-            '— NEVER "Telegram", use "General" only if completely unclear).\n'
-            '- "due_date": The exact date in "YYYY-MM-DD" format resolved relative to today\'s IST date.\n\n'
+            '- "title": short 2-5 word title (e.g., "Electrical Class Test").\n'
+            '- "subject": inferred course name (e.g., "Electrical Engineering", "AI Lab", "Maths").\n'
+            '- "due_date": exact date in "YYYY-MM-DD" format resolved relative to today\'s IST date.\n\n'
             f"MESSAGE:\n{text}"
         )
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config={"response_mime_type": "application/json", "temperature": 0.1},
-        )
-        parsed = _parse_gemini_json(response.text or "{}")
+        parsed = call_gemini_json(prompt)
         if isinstance(parsed, list) and parsed:
             parsed = parsed[0]
         if isinstance(parsed, dict):
@@ -748,6 +746,7 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
                 due_date = raw_date
     except Exception as e:
         print("GEMINI ERROR:", repr(e))
+        fallback_note = f"⚠️ Fallback ({type(e).__name__}: {str(e)[:80]})"
 
     if not title or not due_date:
         fb_title, fb_subj, fb_date = _basic_parse_telegram_deadline(text, today_ist)
@@ -791,10 +790,10 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
         conn.commit()
 
     subject_display = subject_hint or "General"
-    send_telegram_reply(
-        chat_id,
-        f"✅ Saved to StudyOS:\n*{title}* ({subject_display})\nDue: {due_date}",
-    )
+    reply_msg = f"✅ Saved to StudyOS:\n*{title}* ({subject_display})\nDue: {due_date}"
+    if fallback_note:
+        reply_msg = f"{reply_msg}\n{fallback_note}"
+    send_telegram_reply(chat_id, reply_msg)
 
     return {"ok": True}
 
@@ -818,7 +817,6 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
         else:
             mime_type = "image/jpeg"
 
-    client = get_gemini_client()
     prompt = (
         "Extract every class, lecture, lab, or tutorial session from this timetable. "
         "Return ONLY a valid JSON array where each object has exact keys: "
@@ -828,18 +826,11 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
     )
 
     try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[
-                types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
+        encoded_b64 = base64.b64encode(file_bytes).decode("ascii")
+        extracted = call_gemini_json(
+            prompt,
+            inline_part={"mime_type": mime_type, "data": encoded_b64},
         )
-        extracted = _parse_gemini_json(response.text or "[]")
     except HTTPException:
         raise
     except Exception as exc:
