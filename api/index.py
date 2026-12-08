@@ -1,16 +1,14 @@
-"""StudyOS — FastAPI + Neon Postgres backend serving the static frontend from ./public."""
+"""StudyOS — FastAPI + Neon Postgres serverless API."""
 
 from __future__ import annotations
 
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -19,7 +17,6 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-PUBLIC_DIR = Path(__file__).resolve().parent / "public"
 
 pool: ConnectionPool | None = None
 
@@ -373,8 +370,3 @@ def save_preference(key: str, payload: PreferenceIn) -> dict[str, Any]:
         ).fetchone()
         conn.commit()
     return row
-
-
-# Serve static frontend from ./public
-if PUBLIC_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=str(PUBLIC_DIR), html=True), name="public")
