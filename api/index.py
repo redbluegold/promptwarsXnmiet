@@ -221,7 +221,7 @@ def _parse_gemini_json(text: str) -> Any:
 
 
 def call_gemini_json(prompt: str, inline_part: dict[str, str] | None = None) -> Any:
-    """Call Gemini 2.5 Flash REST API directly via httpx and return parsed JSON."""
+    """Call Gemini REST API directly via httpx with automatic 404 model fallback."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("GEMINI_API_KEY is missing")
@@ -231,15 +231,43 @@ def call_gemini_json(prompt: str, inline_part: dict[str, str] | None = None) -> 
         parts.append({"inline_data": inline_part})
     parts.append({"text": prompt})
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
-    resp = httpx.post(
-        url,
-        json={
-            "contents": [{"parts": parts}],
-            "generationConfig": {"responseMimeType": "application/json"},
-        },
-        timeout=15.0,
-    )
+    body = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+    headers = {"Content-Type": "application/json"}
+    params = {"key": api_key}
+
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    resp = httpx.post(url, params=params, headers=headers, json=body, timeout=15.0)
+
+    if resp.status_code == 404:
+        models_resp = httpx.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params=params,
+            timeout=10.0,
+        )
+        models_resp.raise_for_status()
+        models = models_resp.json().get("models", [])
+
+        fallback_name: str | None = None
+        any_gen_name: str | None = None
+        for m in models:
+            methods = m.get("supportedGenerationMethods") or []
+            name = str(m.get("name") or "")
+            if "generateContent" in methods and name:
+                if "flash" in name.lower() and fallback_name is None:
+                    fallback_name = name
+                if any_gen_name is None:
+                    any_gen_name = name
+
+        chosen_model = fallback_name or any_gen_name
+        if not chosen_model:
+            raise ValueError("No Gemini model supporting generateContent was found")
+
+        retry_url = f"https://generativelanguage.googleapis.com/v1beta/{chosen_model}:generateContent"
+        resp = httpx.post(retry_url, params=params, headers=headers, json=body, timeout=15.0)
+
     resp.raise_for_status()
     data = resp.json()
     raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
