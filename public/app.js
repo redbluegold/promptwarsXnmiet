@@ -128,7 +128,7 @@
   }
 
   function rebuildActiveData() {
-    // 1. Merge subjects (BASE + server + custom, deduplicated by id or code/name)
+    // 1. Merge subjects (server + custom, no auto-seeded mock data)
     const mergedSubjects = [];
     const subjIndex = new Map();
 
@@ -148,13 +148,12 @@
       }
     }
 
-    BASE_DATA.subjects.forEach(upsertSubjectEntry);
     serverState.subjects.forEach(upsertSubjectEntry);
     customEntries.subjects.forEach(upsertSubjectEntry);
     activeSubjects = mergedSubjects;
 
-    // 2. Merge topics (update existing topic by id or subjectId+name, else append)
-    const mergedTopics = BASE_DATA.topics.map(normalizeTopic);
+    // 2. Merge topics (server + custom, updating matching topic by id or subjectId+name)
+    const mergedTopics = [];
 
     function upsertTopicEntry(raw) {
       const t = normalizeTopic(raw);
@@ -183,9 +182,9 @@
     customEntries.topics.forEach(upsertTopicEntry);
     activeTopics = mergedTopics;
 
-    // 3. Merge deadlines (deduplicating by id)
+    // 3. Merge deadlines (server + custom, deduplicating by id)
     const deadlineMap = new Map();
-    for (const d of [...BASE_DATA.deadlines, ...serverState.deadlines, ...customEntries.deadlines]) {
+    for (const d of [...serverState.deadlines, ...customEntries.deadlines]) {
       const norm = normalizeDeadline(d);
       if (norm.subjectId && subjIndex.has(norm.subjectId)) {
         norm.subjectId = subjIndex.get(norm.subjectId);
@@ -194,9 +193,7 @@
     }
     activeDeadlines = Array.from(deadlineMap.values());
 
-    activeExtracurriculars = Array.isArray(BASE_DATA.extracurricularNodes)
-      ? [...BASE_DATA.extracurricularNodes]
-      : [];
+    activeExtracurriculars = [];
 
     const extraSchedule = [
       ...serverState.scheduleItems.map((item) => ({
@@ -210,23 +207,29 @@
       ...customEntries.scheduleItems
     ];
 
-    activeWeeklyDays = BASE_DATA.weeklySchedule.days.map((day) => {
-      const extraItems = extraSchedule.filter((item) => item.dayKey === day.key);
+    const emptyWeekDays = [
+      { key: "mon", label: "Mon" },
+      { key: "tue", label: "Tue" },
+      { key: "wed", label: "Wed" },
+      { key: "thu", label: "Thu" },
+      { key: "fri", label: "Fri" },
+      { key: "sat", label: "Sat" },
+      { key: "sun", label: "Sun" }
+    ];
+
+    activeWeeklyDays = emptyWeekDays.map((day) => {
+      const dayItems = extraSchedule.filter((item) => item.dayKey === day.key);
       return {
         ...day,
-        items: [...day.items, ...extraItems]
+        items: dayItems
       };
     });
 
     subjectById = new Map(activeSubjects.map((s) => [s.id, s]));
     topicById = new Map(activeTopics.map((t) => [t.id, t]));
-    graphItemById = new Map([
-      ...activeTopics.map((t) => [t.id, { ...t, isExtracurricular: false }]),
-      ...activeExtracurriculars.map((e) => [
-        e.id,
-        { ...e, subjectId: "extracurricular", isExtracurricular: true }
-      ])
-    ]);
+    graphItemById = new Map(
+      activeTopics.map((t) => [t.id, { ...t, isExtracurricular: false }])
+    );
   }
 
   rebuildActiveData();
@@ -781,9 +784,7 @@
     }
     writeStorage(STORAGE_KEYS.completedDeadlines, JSON.stringify(Array.from(completedDeadlineIds)));
     refreshHeroStatus();
-    renderPinnedDeadlines();
     renderWeeklyGrid();
-    renderDirectDeadlines();
     updatePlannerUI();
   }
 
@@ -795,40 +796,6 @@
       baseDate.getMonth(),
       baseDate.getDate() + diffToMon + offsetWeeks * 7
     );
-  }
-
-  function renderPinnedDeadlines() {
-    const container = document.getElementById("pinned-deadlines-list");
-    if (!container) return;
-
-    const sorted = getSortedDeadlines();
-    const upcoming = sorted.filter((d) => d.daysLeft >= 0);
-    const top3 = (upcoming.length >= 3 ? upcoming : sorted).slice(0, 3);
-
-    container.innerHTML = top3
-      .map((d) => {
-        const subjCode = d.subject
-          ? d.subject.code
-          : d.type === "Telegram"
-          ? "Telegram"
-          : "General";
-        const isDone = completedDeadlineIds.has(d.id);
-        return `
-          <label class="pinned-chip ${isDone ? "deadline-done" : ""}">
-            <input
-              type="checkbox"
-              class="deadline-check"
-              data-deadline-id="${escapeHtml(d.id)}"
-              ${isDone ? "checked" : ""}
-              aria-label="Mark ${escapeHtml(d.title)} as done"
-            />
-            <span class="pinned-days">${escapeHtml(formatDaysLeft(d.daysLeft))}</span>
-            <span class="pinned-task deadline-strike">${escapeHtml(d.title)}</span>
-            <span class="pinned-subj">${escapeHtml(subjCode)}</span>
-          </label>
-        `;
-      })
-      .join("");
   }
 
   function buildEnrichedWeeklyDays(offsetWeeks = 0) {
@@ -1015,8 +982,8 @@
     const cal = BASE_DATA.monthlyCalendar;
     if (heading) heading.textContent = cal.monthLabel;
 
-    // Include custom December 2026 deadlines in monthly view too
-    const customDecEvents = customEntries.deadlines
+    // Populate monthly grid solely from activeDeadlines in December 2026
+    const allEvents = activeDeadlines
       .filter((dl) => dl.dueDate && dl.dueDate.startsWith("2026-12-"))
       .map((dl) => ({
         day: Number(dl.dueDate.split("-")[2]),
@@ -1024,8 +991,6 @@
         type: dl.type === "Exam" ? "exam" : "submission",
         subjectId: dl.subjectId
       }));
-
-    const allEvents = [...cal.events, ...customDecEvents];
 
     const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let html = weekdays.map((w) => `<div class="monthly-weekday">${w}</div>`).join("");
@@ -1037,19 +1002,10 @@
     const isDec2026 = TODAY.getFullYear() === 2026 && TODAY.getMonth() === 11;
 
     for (let dayNum = 1; dayNum <= cal.daysCount; dayNum++) {
-      const slotIndex = cal.startWeekdayOffset + dayNum - 1;
-      const weekRow = Math.floor(slotIndex / 7) + 1;
-      const isHeavy = cal.heavyWeeks.includes(weekRow);
-
-      const isExamWindow = cal.examWindows.some(
-        (win) => dayNum >= win.startDay && dayNum <= win.endDay
-      );
       const isTodayCell = isDec2026 && TODAY.getDate() === dayNum;
       const dayEvents = allEvents.filter((ev) => ev.day === dayNum);
 
       const classes = ["month-cell"];
-      if (isHeavy) classes.push("heavy-week");
-      if (isExamWindow) classes.push("exam-window");
       if (isTodayCell) classes.push("today-cell");
 
       const eventsHtml = dayEvents
@@ -1073,53 +1029,6 @@
     grid.innerHTML = html;
   }
 
-  function renderDirectDeadlines() {
-    const container = document.getElementById("deadlines-list");
-    if (!container) return;
-
-    const sorted = getSortedDeadlines();
-    container.innerHTML = sorted
-      .map((dl) => {
-        const dotClass = dl.daysLeft <= 3 ? "dot-red" : dl.daysLeft <= 7 ? "dot-amber" : "dot-zinc";
-        const numLabel = dl.daysLeft === 0 ? "0d" : dl.daysLeft > 0 ? `${dl.daysLeft}d` : `-${Math.abs(dl.daysLeft)}d`;
-        const unitLabel = dl.daysLeft < 0 ? "overdue" : dl.daysLeft === 0 ? "today" : "left";
-        const subjName = dl.subject
-          ? `${dl.subject.code} • ${dl.subject.shortName}`
-          : dl.type === "Telegram"
-          ? "Telegram"
-          : "General";
-        const isDone = completedDeadlineIds.has(dl.id);
-
-        return `
-          <div class="deadline-row ${isDone ? "deadline-done" : ""}">
-            <input
-              type="checkbox"
-              class="deadline-check"
-              data-deadline-id="${escapeHtml(dl.id)}"
-              ${isDone ? "checked" : ""}
-              aria-label="Mark ${escapeHtml(dl.title)} as done"
-            />
-            <div class="deadline-main">
-              <div class="deadline-top-meta">
-                <div class="countdown-box">
-                  <span class="status-dot ${dotClass}" aria-hidden="true"></span>
-                  <span class="countdown-num">${escapeHtml(numLabel)}</span>
-                  <span class="countdown-unit">${escapeHtml(unitLabel)}</span>
-                </div>
-                <span class="deadline-weight">${escapeHtml(dl.weight || dl.type)}</span>
-              </div>
-              <div class="deadline-title deadline-strike">${escapeHtml(dl.title)}</div>
-              <div class="deadline-meta">
-                <span class="subject-pill">${escapeHtml(subjName)}</span>
-                <span class="deadline-date-mono">${escapeHtml(formatShortDate(dl.dueDate))} • ${escapeHtml(dl.time || "11:59 PM")}</span>
-              </div>
-            </div>
-          </div>
-        `;
-      })
-      .join("");
-  }
-
   function initWeeklyOverview() {
     if (autoPlannedBlocks === null) {
       autoPlannedBlocks = computeAutoPlanBlocks();
@@ -1127,47 +1036,16 @@
     }
 
     updatePlannerUI();
-    renderPinnedDeadlines();
     renderWeeklyGrid();
     renderMonthlyGrid();
-    renderDirectDeadlines();
 
     const segButtons = Array.from(document.querySelectorAll(".seg-btn"));
-    const pinnedStrip = document.getElementById("pinned-deadlines-strip");
     const weekNavGroup = document.getElementById("week-nav-group");
-    const deadlinesToggleBtn = document.getElementById("deadlines-toggle-btn");
-    const deadlinesPushPanel = document.getElementById("deadlines-push-panel");
-    const closeDeadlinesPanelBtn = document.getElementById("close-deadlines-panel-btn");
 
     const panels = {
       weekly: document.getElementById("view-weekly"),
       monthly: document.getElementById("view-monthly")
     };
-
-    function setDeadlinesPanelOpen(isOpen) {
-      writeStorage(STORAGE_KEYS.deadlinesPanelOpen, JSON.stringify(Boolean(isOpen)));
-      if (deadlinesPushPanel) {
-        deadlinesPushPanel.classList.toggle("open", Boolean(isOpen));
-      }
-      if (deadlinesToggleBtn) {
-        deadlinesToggleBtn.classList.toggle("active", Boolean(isOpen));
-        deadlinesToggleBtn.setAttribute("aria-expanded", String(Boolean(isOpen)));
-      }
-    }
-
-    if (deadlinesToggleBtn && deadlinesPushPanel) {
-      deadlinesToggleBtn.addEventListener("click", () => {
-        setDeadlinesPanelOpen(!deadlinesPushPanel.classList.contains("open"));
-      });
-    }
-
-    if (closeDeadlinesPanelBtn) {
-      closeDeadlinesPanelBtn.addEventListener("click", () => {
-        setDeadlinesPanelOpen(false);
-      });
-    }
-
-    setDeadlinesPanelOpen(readJsonStorage(STORAGE_KEYS.deadlinesPanelOpen, false) === true);
 
     function setOverviewMode(mode) {
       const validMode = panels[mode] ? mode : "weekly";
@@ -1185,9 +1063,6 @@
         panel.classList.toggle("active", key === validMode);
       });
 
-      if (pinnedStrip) {
-        pinnedStrip.classList.toggle("hidden", validMode !== "weekly");
-      }
       if (weekNavGroup) {
         weekNavGroup.classList.toggle("hidden", validMode !== "weekly");
       }
@@ -1329,16 +1204,15 @@
       });
     }
 
-    // Synced deadline checkbox delegation across all 3 views
-    ["pinned-deadlines-list", "weekly-grid", "deadlines-list"].forEach((containerId) => {
-      const el = document.getElementById(containerId);
-      if (!el) return;
-      el.addEventListener("change", (e) => {
+    // Synced deadline checkbox delegation inside Weekly Grid
+    const weeklyGridEl = document.getElementById("weekly-grid");
+    if (weeklyGridEl) {
+      weeklyGridEl.addEventListener("change", (e) => {
         const cb = e.target.closest(".deadline-check");
         if (!cb) return;
         toggleDeadlineDone(cb.dataset.deadlineId);
       });
-    });
+    }
 
     setOverviewMode(readStorage(STORAGE_KEYS.overviewMode, "weekly"));
 
@@ -2078,7 +1952,20 @@
 
   function populateFlowSubjectDropdown() {
     const select = document.getElementById("flow-subject-select");
+    const output = document.getElementById("mermaid-output");
+    const banner = document.getElementById("flow-priority-banner");
     if (!select) return;
+
+    if (!activeSubjects.length) {
+      select.innerHTML = `<option value="">No subjects yet</option>`;
+      if (banner) {
+        banner.innerHTML = `Add a topic via <strong>+ Add</strong> or sync scores to generate a study flow.`;
+      }
+      if (output) {
+        output.innerHTML = `<div class="info-empty">No subjects available yet.</div>`;
+      }
+      return;
+    }
 
     const currentVal = select.value;
     select.innerHTML = activeSubjects
@@ -2196,6 +2083,8 @@
     if (!gaps.length) {
       const msg = cramModeEnabled
         ? "No weak or prerequisite-exposed topics have exams in the next 72 hours."
+        : activeTopics.length === 0
+        ? "No gaps flagged yet. Add topics via + Add or sync scores to run diagnostics."
         : "All topics and prerequisites are above 65% mastery.";
       listEl.innerHTML = `<div class="graph-info-bar"><div class="info-empty">${msg}</div></div>`;
       return;
@@ -2330,6 +2219,14 @@
     const rightBody = document.getElementById("compare-body-right");
     if (!leftSelect || !rightSelect) return;
 
+    if (!activeSubjects.length) {
+      leftSelect.innerHTML = `<option value="">No subjects yet</option>`;
+      rightSelect.innerHTML = `<option value="">No subjects yet</option>`;
+      if (leftBody) leftBody.innerHTML = `<div class="info-empty">Add a subject to compare mastery.</div>`;
+      if (rightBody) rightBody.innerHTML = `<div class="info-empty">Add a subject to compare mastery.</div>`;
+      return;
+    }
+
     const prevLeft = leftSelect.value;
     const prevRight = rightSelect.value;
 
@@ -2340,22 +2237,21 @@
     leftSelect.innerHTML = optionsHtml;
     rightSelect.innerHTML = optionsHtml;
 
-    const savedLeft = readStorage(STORAGE_KEYS.compareLeft, activeSubjects[0].id);
-    const savedRight = readStorage(
-      STORAGE_KEYS.compareRight,
-      activeSubjects[1] ? activeSubjects[1].id : activeSubjects[0].id
-    );
+    const fallbackLeft = activeSubjects[0].id;
+    const fallbackRight = activeSubjects[1] ? activeSubjects[1].id : activeSubjects[0].id;
+    const savedLeft = readStorage(STORAGE_KEYS.compareLeft, fallbackLeft);
+    const savedRight = readStorage(STORAGE_KEYS.compareRight, fallbackRight);
 
     leftSelect.value = subjectById.has(prevLeft)
       ? prevLeft
       : subjectById.has(savedLeft)
       ? savedLeft
-      : activeSubjects[0].id;
+      : fallbackLeft;
     rightSelect.value = subjectById.has(prevRight)
       ? prevRight
       : subjectById.has(savedRight)
       ? savedRight
-      : activeSubjects[1].id;
+      : fallbackRight;
 
     renderCompareColumn(leftBody, leftSelect.value);
     renderCompareColumn(rightBody, rightSelect.value);
@@ -2388,10 +2284,8 @@
     rebuildActiveData();
     refreshHeroStatus();
     updatePlannerUI();
-    renderPinnedDeadlines();
     renderWeeklyGrid();
     renderMonthlyGrid();
-    renderDirectDeadlines();
     rebuildVisGraphData();
     populateFlowSubjectDropdown();
     renderGapFinder();
@@ -2689,18 +2583,28 @@
     }
   }
 
+  let lastServerStateSnapshot = "";
+
   async function syncFromBackend() {
     try {
       const res = await fetch("/api/state");
       if (!res.ok) return;
       const data = await res.json();
 
-      serverState = {
+      const nextState = {
         subjects: Array.isArray(data.subjects) ? data.subjects : [],
         topics: Array.isArray(data.topics) ? data.topics : [],
         deadlines: Array.isArray(data.deadlines) ? data.deadlines : [],
         scheduleItems: Array.isArray(data.scheduleItems) ? data.scheduleItems : []
       };
+
+      const nextSnapshot = JSON.stringify(nextState);
+      if (nextSnapshot === lastServerStateSnapshot) {
+        return;
+      }
+
+      lastServerStateSnapshot = nextSnapshot;
+      serverState = nextState;
 
       // Ensure any newly synced subjects from Neon are enabled in graph filters
       for (const s of serverState.subjects) {
@@ -2718,8 +2622,49 @@
 
       refreshAllViews();
     } catch {
-      // Offline / file:// fallback: keep local data.js + localStorage seamlessly
+      // Offline fallback
     }
+  }
+
+  function initResetButton() {
+    const resetBtn = document.getElementById("reset-all-btn");
+    if (!resetBtn) return;
+
+    resetBtn.addEventListener("click", async () => {
+      const confirmed = window.confirm(
+        "Reset everything? This will delete all subjects, topics, deadlines, and timetable items from StudyOS."
+      );
+      if (!confirmed) return;
+
+      resetBtn.disabled = true;
+      try {
+        await fetch("/api/reset", { method: "POST" });
+      } catch {
+        // Proceed clearing local state even if offline
+      }
+
+      try {
+        localStorage.clear();
+      } catch {
+        // Ignore storage errors
+      }
+
+      serverState = { subjects: [], topics: [], deadlines: [], scheduleItems: [] };
+      lastServerStateSnapshot = JSON.stringify(serverState);
+      customEntries = { subjects: [], topics: [], deadlines: [], scheduleItems: [] };
+      completedDeadlineIds.clear();
+      autoPlannedBlocks = [];
+      cramModeEnabled = false;
+      activeGraphGroups.clear();
+      activeGraphGroups.add("extracurricular");
+      selectedNodeId = null;
+
+      const nameDisplay = document.getElementById("student-name-display");
+      if (nameDisplay) nameDisplay.textContent = BASE_DATA.student.defaultName;
+
+      refreshAllViews();
+      resetBtn.disabled = false;
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -2734,6 +2679,8 @@
     initGapFinder();
     initCompare();
     initAddModal();
+    initResetButton();
     syncFromBackend();
+    setInterval(syncFromBackend, 4000);
   });
 })();

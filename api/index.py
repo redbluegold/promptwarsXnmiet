@@ -231,8 +231,12 @@ def _parse_gemini_json(text: str) -> Any:
     return json.loads(cleaned)
 
 
-def call_gemini_json(prompt: str, inline_part: dict[str, str] | None = None) -> Any:
-    """Call Gemini REST API with minimal payload, 404 model fallback, and exact error surfacing."""
+def call_gemini_json(
+    prompt: str,
+    file_bytes: bytes | None = None,
+    mime_type: str | None = None,
+) -> dict | list:
+    """Call Gemini REST API across multiple Flash models with automatic fallback."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("GEMINI_API_KEY is missing")
@@ -242,54 +246,47 @@ def call_gemini_json(prompt: str, inline_part: dict[str, str] | None = None) -> 
         if "JSON array" in prompt
         else "\n\nReturn ONLY a raw valid JSON object with no markdown or extra text."
     )
-    parts: list[dict[str, Any]] = []
-    if inline_part is not None:
-        parts.append({"inline_data": inline_part})
-    parts.append({"text": prompt + suffix})
+    parts: list[dict[str, Any]] = [{"text": prompt + suffix}]
+    if file_bytes and mime_type:
+        parts.append(
+            {
+                "inlineData": {
+                    "mimeType": mime_type,
+                    "data": base64.b64encode(file_bytes).decode("utf-8"),
+                }
+            }
+        )
 
     body = {"contents": [{"parts": parts}]}
     headers = {"Content-Type": "application/json"}
     params = {"key": api_key}
 
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    resp = httpx.post(url, params=params, headers=headers, json=body, timeout=15.0)
+    models = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+    ]
 
-    if resp.status_code == 404:
-        models_resp = httpx.get(
-            "https://generativelanguage.googleapis.com/v1beta/models",
-            params=params,
-            timeout=10.0,
-        )
-        if models_resp.status_code >= 400:
-            raise RuntimeError(f"HTTP {models_resp.status_code}: {models_resp.text[:140]}")
-        models = models_resp.json().get("models", [])
+    last_error = "All Gemini models failed"
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            resp = httpx.post(url, params=params, headers=headers, json=body, timeout=15.0)
+        except httpx.TimeoutException as exc:
+            last_error = f"Timeout on {model}: {exc}"
+            continue
+        if resp.status_code in (404, 429, 500, 503):
+            last_error = f"HTTP {resp.status_code}: {resp.text[:140]}"
+            continue
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:140]}")
 
-        excluded = ("image", "tts", "audio", "embedding")
-        fallback_name: str | None = None
-        any_gen_name: str | None = None
-        for m in models:
-            methods = m.get("supportedGenerationMethods") or []
-            name = str(m.get("name") or "")
-            lower_name = name.lower()
-            if "generateContent" in methods and name and not any(bad in lower_name for bad in excluded):
-                if "flash" in lower_name and fallback_name is None:
-                    fallback_name = name
-                if any_gen_name is None:
-                    any_gen_name = name
+        data = resp.json()
+        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+        return _parse_gemini_json(raw_text)
 
-        chosen_model = fallback_name or any_gen_name
-        if not chosen_model:
-            raise ValueError("No Gemini model supporting generateContent was found")
-
-        retry_url = f"https://generativelanguage.googleapis.com/v1beta/{chosen_model}:generateContent"
-        resp = httpx.post(retry_url, params=params, headers=headers, json=body, timeout=15.0)
-
-    if resp.status_code >= 400:
-        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:140]}")
-
-    data = resp.json()
-    raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-    return _parse_gemini_json(raw_text)
+    raise RuntimeError(last_error)
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +324,20 @@ def get_state() -> dict[str, Any]:
         "scheduleItems": schedule_items,
         "preferences": preferences,
     }
+
+
+@app.post("/api/reset")
+def reset_all_data() -> dict[str, str]:
+    """Delete all StudyOS records from Neon Postgres."""
+    db = get_pool()
+    with db.connection() as conn:
+        conn.execute("DELETE FROM study_deadlines")
+        conn.execute("DELETE FROM study_schedule_items")
+        conn.execute("DELETE FROM study_topics")
+        conn.execute("DELETE FROM study_subjects")
+        conn.execute("DELETE FROM study_preferences")
+        conn.commit()
+    return {"status": "reset"}
 
 
 @app.post("/api/subjects", status_code=201)
@@ -672,15 +683,54 @@ def _basic_parse_telegram_deadline(text: str, today_ist: date) -> tuple[str, str
     return (title[:120] or "Telegram Task"), subject_hint, due_date
 
 
+def _download_telegram_file(file_id: str) -> bytes:
+    """Resolve file_path via Telegram getFile and download the raw bytes."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        raise ValueError("TELEGRAM_BOT_TOKEN is missing")
+
+    meta_resp = httpx.get(
+        f"https://api.telegram.org/bot{token}/getFile",
+        params={"file_id": file_id},
+        timeout=10.0,
+    )
+    meta_resp.raise_for_status()
+    file_path = meta_resp.json()["result"]["file_path"]
+
+    dl_resp = httpx.get(
+        f"https://api.telegram.org/file/bot{token}/{file_path}",
+        timeout=20.0,
+    )
+    dl_resp.raise_for_status()
+    return dl_resp.content
+
+
+def _resolve_subject_id(conn: Any, subject_hint: str | None) -> str | None:
+    if not subject_hint:
+        return None
+    row = conn.execute(
+        """
+        SELECT id FROM study_subjects
+        WHERE LOWER(id) = LOWER(%s)
+           OR LOWER(code) = LOWER(%s)
+           OR LOWER(short_name) = LOWER(%s)
+           OR LOWER(name) = LOWER(%s)
+        LIMIT 1
+        """,
+        (subject_hint, subject_hint, subject_hint, subject_hint),
+    ).fetchone()
+    return row["id"] if row else None
+
+
 @app.post("/api/telegram")
 def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
-    """Handle /today summary command or parse forwarded messages into study_deadlines."""
+    """Handle /today, /start, PDF/photo timetable uploads, and text deadline parsing."""
     message = payload.get("message") or payload.get("edited_message") or {}
     text = (message.get("text") or "").strip()
+    caption = (message.get("caption") or "").strip()
+    document = message.get("document")
+    photos = message.get("photo")
     chat_id = (message.get("chat") or {}).get("id")
-
-    if not text:
-        return {"ok": True}
 
     now_ist = datetime.now(IST)
     today_ist = now_ist.date()
@@ -754,92 +804,155 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
     if text.lower().startswith("/start"):
         send_telegram_reply(
             chat_id,
-            "👋 StudyOS Bot connected! Forward any deadline or send /today.",
+            "👋 StudyOS Bot connected! Forward any deadline, send a timetable PDF/photo, or use /today.",
         )
         return {"ok": True}
 
     if text.startswith("/"):
         return {"ok": True}
 
-    # 3. Parse messy group-chat / forwarded message with Gemini (fallback to basic parser)
-    title: str | None = None
-    subject_hint: str | None = None
-    due_date: str | None = None
+    # 3. Determine if media (PDF/Photo) or text message
+    file_bytes: bytes | None = None
+    mime_type: str | None = None
+
+    if isinstance(document, dict) and document.get("file_id"):
+        try:
+            file_bytes = _download_telegram_file(document["file_id"])
+            mime_type = document.get("mime_type") or "application/pdf"
+        except Exception as e:
+            print("TELEGRAM FILE ERROR:", repr(e))
+            send_telegram_reply(chat_id, f"⚠️ Could not download file: {str(e)[:80]}")
+            return {"ok": True}
+    elif isinstance(photos, list) and photos:
+        try:
+            file_id = photos[-1]["file_id"]
+            file_bytes = _download_telegram_file(file_id)
+            mime_type = "image/jpeg"
+        except Exception as e:
+            print("TELEGRAM PHOTO ERROR:", repr(e))
+            send_telegram_reply(chat_id, f"⚠️ Could not download photo: {str(e)[:80]}")
+            return {"ok": True}
+
+    combined_text = text or caption
+    if not file_bytes and not combined_text:
+        return {"ok": True}
+
+    # 4. Call Gemini with unified schedule_items + exams schema
+    schedule_items: list[dict[str, Any]] = []
+    exams: list[dict[str, Any]] = []
     fallback_note: str | None = None
 
     try:
         prompt = (
             f"Today's date in IST is {today_ist.isoformat()} ({now_ist.strftime('%A')}). "
-            "Extract the academic deadline/event from this student message and return ONLY strict JSON "
-            'with exact keys "title", "subject", and "due_date":\n'
-            '- "title": short 2-5 word title (e.g., "Electrical Class Test").\n'
-            '- "subject": inferred course name (e.g., "Electrical Engineering", "AI Lab", "Maths").\n'
-            '- "due_date": exact date in "YYYY-MM-DD" format resolved relative to today\'s IST date.\n\n'
-            f"MESSAGE:\n{text}"
+            "Extract any recurring class/lecture schedule items AND any exam/assignment deadlines from the provided input. "
+            "Return ONLY a JSON object with exact keys:\n"
+            '{"schedule_items": [{"title": "...", "day": "Monday", "start_time": "09:00", "end_time": "10:00"}], '
+            '"exams": [{"title": "short 2-5 word title", "subject": "inferred course name", "due_date": "YYYY-MM-DD"}]}.\n'
+            "Use empty arrays [] for any category with no matches. Resolve relative dates using today's IST date."
         )
-        parsed = call_gemini_json(prompt)
-        if isinstance(parsed, list) and parsed:
-            parsed = parsed[0]
+        if combined_text:
+            prompt += f"\n\nMESSAGE / CAPTION:\n{combined_text}"
+
+        parsed = call_gemini_json(prompt, file_bytes=file_bytes, mime_type=mime_type)
         if isinstance(parsed, dict):
-            raw_title = str(parsed.get("title") or "").strip()
-            raw_subj = str(parsed.get("subject") or "").strip()
-            raw_date = str(parsed.get("due_date") or "").strip()
-            if raw_title:
-                title = raw_title[:120]
-            if raw_subj and raw_subj.lower() not in {"general", "telegram"}:
-                subject_hint = raw_subj
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
-                due_date = raw_date
+            if isinstance(parsed.get("schedule_items"), list):
+                schedule_items = parsed["schedule_items"]
+            if isinstance(parsed.get("exams"), list):
+                exams = parsed["exams"]
+            # Handle legacy single-object shape if returned
+            if not exams and parsed.get("title") and parsed.get("due_date"):
+                exams = [parsed]
     except Exception as e:
         print("GEMINI ERROR:", repr(e))
-        fallback_note = f"⚠️ Fallback ({type(e).__name__}: {str(e)[:80]})"
-
-    if not title or not due_date:
-        fb_title, fb_subj, fb_date = _basic_parse_telegram_deadline(text, today_ist)
-        title = title or fb_title
-        subject_hint = subject_hint or fb_subj
-        due_date = due_date or fb_date
+        if not file_bytes and combined_text:
+            fb_title, fb_subj, fb_date = _basic_parse_telegram_deadline(combined_text, today_ist)
+            exams = [{"title": fb_title, "subject": fb_subj or "General", "due_date": fb_date}]
+            fallback_note = f"⚠️ Fallback ({type(e).__name__}: {str(e)[:80]})"
+        else:
+            send_telegram_reply(
+                chat_id,
+                f"⚠️ Could not parse uploaded file ({type(e).__name__}: {str(e)[:80]})",
+            )
+            return {"ok": True}
 
     db = get_pool()
-    with db.connection() as conn:
-        resolved_subject_id: str | None = None
-        if subject_hint:
-            row = conn.execute(
-                """
-                SELECT id FROM study_subjects
-                WHERE LOWER(id) = LOWER(%s)
-                   OR LOWER(code) = LOWER(%s)
-                   OR LOWER(short_name) = LOWER(%s)
-                   OR LOWER(name) = LOWER(%s)
-                LIMIT 1
-                """,
-                (subject_hint, subject_hint, subject_hint, subject_hint),
-            ).fetchone()
-            resolved_subject_id = row["id"] if row else None
+    saved_classes = 0
+    saved_exams: list[tuple[str, str, str]] = []
 
-        conn.execute(
-            """
-            INSERT INTO study_deadlines (id, title, subject_id, due_date, time_label, type, weight, completed)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                f"dl_tg_{uuid4().hex[:8]}",
-                title,
-                resolved_subject_id,
-                due_date,
-                "11:59 PM",
-                "Telegram",
-                "Telegram",
-                False,
-            ),
-        )
+    with db.connection() as conn:
+        for item in schedule_items:
+            if not isinstance(item, dict):
+                continue
+            s_title = str(item.get("title") or "").strip()
+            day_raw = str(item.get("day") or "").strip().lower()
+            day_key = DAY_NAME_TO_KEY.get(day_raw)
+            start_t = str(item.get("start_time") or "").strip()
+            end_t = str(item.get("end_time") or "").strip()
+            if not s_title or not day_key or not start_t or not end_t:
+                continue
+
+            conn.execute(
+                """
+                INSERT INTO study_schedule_items (id, day_key, category, time_label, title, subject_id, meta)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    f"sched_tg_{uuid4().hex[:8]}",
+                    day_key,
+                    "lecture",
+                    f"{start_t}–{end_t}",
+                    s_title[:80],
+                    None,
+                    "Imported via Telegram",
+                ),
+            )
+            saved_classes += 1
+
+        for ex in exams:
+            if not isinstance(ex, dict):
+                continue
+            e_title = str(ex.get("title") or "").strip()[:120]
+            e_subj = str(ex.get("subject") or "").strip()
+            e_date = str(ex.get("due_date") or "").strip()
+            if not e_title or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", e_date):
+                continue
+
+            subj_clean = "" if e_subj.lower() in {"general", "telegram"} else e_subj
+            resolved_subj = _resolve_subject_id(conn, subj_clean)
+            conn.execute(
+                """
+                INSERT INTO study_deadlines (id, title, subject_id, due_date, time_label, type, weight, completed)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    f"dl_tg_{uuid4().hex[:8]}",
+                    e_title,
+                    resolved_subj,
+                    e_date,
+                    "11:59 PM",
+                    "Telegram",
+                    subj_clean or "Telegram",
+                    False,
+                ),
+            )
+            saved_exams.append((e_title, subj_clean or "General", e_date))
+
         conn.commit()
 
-    subject_display = subject_hint or "General"
-    reply_msg = f"✅ Saved to StudyOS:\n*{title}* ({subject_display})\nDue: {due_date}"
-    if fallback_note:
-        reply_msg = f"{reply_msg}\n{fallback_note}"
-    send_telegram_reply(chat_id, reply_msg)
+    if file_bytes or saved_classes > 0 or len(saved_exams) > 1:
+        summary = f"✅ Imported {saved_classes} classes and {len(saved_exams)} exams into StudyOS!"
+        if fallback_note:
+            summary = f"{summary}\n{fallback_note}"
+        send_telegram_reply(chat_id, summary)
+    elif len(saved_exams) == 1:
+        t, s, d = saved_exams[0]
+        reply_msg = f"✅ Saved to StudyOS:\n*{t}* ({s})\nDue: {d}"
+        if fallback_note:
+            reply_msg = f"{reply_msg}\n{fallback_note}"
+        send_telegram_reply(chat_id, reply_msg)
+    else:
+        send_telegram_reply(chat_id, "ℹ️ No classes or deadlines found in that message.")
 
     return {"ok": True}
 
@@ -872,10 +985,10 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
     )
 
     try:
-        encoded_b64 = base64.b64encode(file_bytes).decode("ascii")
         extracted = call_gemini_json(
             prompt,
-            inline_part={"mime_type": mime_type, "data": encoded_b64},
+            file_bytes=file_bytes,
+            mime_type=mime_type,
         )
     except HTTPException:
         raise

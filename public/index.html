@@ -34,7 +34,12 @@
         <a href="#gap-finder" class="nav-link" data-section="gap-finder">Gap Finder</a>
         <a href="#compare" class="nav-link" data-section="compare">Compare</a>
       </nav>
-      <button type="button" id="nav-add-btn" class="add-trigger-btn nav-add-btn" aria-haspopup="dialog">+ Add</button>
+      <div class="nav-actions">
+        <button type="button" id="reset-all-btn" class="reset-trigger-btn" title="Clear all data and reset dashboard">
+          Reset Everything
+        </button>
+        <button type="button" id="nav-add-btn" class="add-trigger-btn nav-add-btn" aria-haspopup="dialog">+ Add</button>
+      </div>
     </div>
   </header>
 
@@ -119,17 +124,6 @@
               <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-view="weekly">Weekly</button>
               <button type="button" class="seg-btn" role="tab" aria-selected="false" data-view="monthly">Monthly</button>
             </div>
-
-            <button
-              type="button"
-              id="deadlines-toggle-btn"
-              class="deadlines-toggle-btn"
-              aria-expanded="false"
-              aria-controls="deadlines-push-panel"
-            >
-              <span class="status-dot dot-red" aria-hidden="true"></span>
-              <span>Deadlines</span>
-            </button>
           </div>
         </div>
 
@@ -180,76 +174,45 @@
           <div id="cram-focus-list" class="cram-focus-list"></div>
         </div>
 
-        <!-- Pinned Top 3 Nearest Deadlines Strip (shown in Weekly view) -->
-        <div id="pinned-deadlines-strip" class="pinned-deadlines-strip">
-          <div class="pinned-label">
-            <span class="pinned-dot" aria-hidden="true"></span>
-            <span>Nearest Deadlines</span>
+        <!-- Weekly View -->
+        <div id="view-weekly" class="overview-panel active">
+          <div class="category-legend" id="weekly-legend" aria-label="Filter schedule categories">
+            <button type="button" class="legend-chip active" data-cat="lecture">
+              <span class="legend-swatch swatch-lecture"></span>
+              <span>Lectures &amp; Classes</span>
+            </button>
+            <button type="button" class="legend-chip active" data-cat="deadline">
+              <span class="legend-swatch swatch-deadline"></span>
+              <span>Deadlines &amp; Exams</span>
+            </button>
+            <button type="button" class="legend-chip active" data-cat="study">
+              <span class="legend-swatch swatch-study"></span>
+              <span>Priority Study Blocks</span>
+            </button>
+            <button type="button" class="legend-chip active" data-cat="extracurricular">
+              <span class="legend-swatch swatch-extracurricular"></span>
+              <span>Extracurriculars</span>
+            </button>
           </div>
-          <div id="pinned-deadlines-list" class="pinned-deadlines-list"></div>
+
+          <div id="weekly-grid" class="weekly-grid"></div>
         </div>
 
-        <!-- Calendar + Collapsible Right-Side Push Panel for Deadlines -->
-        <div id="overview-workspace" class="overview-workspace">
-          <div id="calendar-main-area" class="calendar-main-area">
-            <!-- Weekly View -->
-            <div id="view-weekly" class="overview-panel active">
-              <div class="category-legend" id="weekly-legend" aria-label="Filter schedule categories">
-                <button type="button" class="legend-chip active" data-cat="lecture">
-                  <span class="legend-swatch swatch-lecture"></span>
-                  <span>Lectures &amp; Classes</span>
-                </button>
-                <button type="button" class="legend-chip active" data-cat="deadline">
-                  <span class="legend-swatch swatch-deadline"></span>
-                  <span>Deadlines &amp; Exams</span>
-                </button>
-                <button type="button" class="legend-chip active" data-cat="study">
-                  <span class="legend-swatch swatch-study"></span>
-                  <span>Priority Study Blocks</span>
-                </button>
-                <button type="button" class="legend-chip active" data-cat="extracurricular">
-                  <span class="legend-swatch swatch-extracurricular"></span>
-                  <span>Extracurriculars</span>
-                </button>
-              </div>
-
-              <div id="weekly-grid" class="weekly-grid"></div>
+        <!-- Monthly View -->
+        <div id="view-monthly" class="overview-panel hidden">
+          <div class="monthly-toolbar">
+            <div class="monthly-title-group">
+              <h3 id="monthly-heading" class="monthly-heading">December 2026</h3>
+              <span class="monthly-hint">30-Day Academic Horizon</span>
             </div>
-
-            <!-- Monthly View -->
-            <div id="view-monthly" class="overview-panel hidden">
-              <div class="monthly-toolbar">
-                <div class="monthly-title-group">
-                  <h3 id="monthly-heading" class="monthly-heading">December 2026</h3>
-                  <span class="monthly-hint">30-Day Academic Horizon</span>
-                </div>
-                <div class="monthly-legend">
-                  <span class="m-badge"><span class="status-dot dot-red"></span>Exam Window</span>
-                  <span class="m-badge"><span class="status-dot dot-cyan"></span>Submission</span>
-                  <span class="m-badge"><span class="status-dot dot-amber"></span>Heavy Week</span>
-                  <span class="m-badge"><span class="status-dot dot-zinc"></span>Club / Sport</span>
-                </div>
-              </div>
-              <div id="monthly-grid" class="monthly-grid"></div>
+            <div class="monthly-legend">
+              <span class="m-badge"><span class="status-dot dot-red"></span>Exam Window</span>
+              <span class="m-badge"><span class="status-dot dot-cyan"></span>Submission</span>
+              <span class="m-badge"><span class="status-dot dot-amber"></span>Heavy Week</span>
+              <span class="m-badge"><span class="status-dot dot-zinc"></span>Club / Sport</span>
             </div>
           </div>
-
-          <!-- Right-Side Push Panel for Deadlines -->
-          <aside id="deadlines-push-panel" class="deadlines-push-panel" aria-label="Direct Deadlines">
-            <div class="push-panel-header">
-              <div class="push-panel-title-group">
-                <span class="status-dot dot-red" aria-hidden="true"></span>
-                <h3 class="push-panel-title">Deadlines</h3>
-              </div>
-              <button
-                type="button"
-                id="close-deadlines-panel-btn"
-                class="push-panel-close-btn"
-                aria-label="Close deadlines panel"
-              >&times;</button>
-            </div>
-            <div id="deadlines-list" class="deadlines-list"></div>
-          </aside>
+          <div id="monthly-grid" class="monthly-grid"></div>
         </div>
       </div>
     </section>

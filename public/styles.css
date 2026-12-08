@@ -1848,6 +1848,33 @@ body {
    "+ Add" Buttons, Smart Planner Bar, Cram Mode & Modal
    ========================================================================== */
 
+.nav-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.reset-trigger-btn {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text-meta);
+  background: transparent;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  padding: 6px 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color var(--transition), color var(--transition), background-color var(--transition);
+}
+
+.reset-trigger-btn:hover {
+  color: var(--dot-red);
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.06);
+}
+
 .add-trigger-btn {
   font-family: var(--font-mono);
   font-size: 0.78rem;
