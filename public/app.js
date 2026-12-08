@@ -74,6 +74,13 @@
   if (!Array.isArray(customEntries.deadlines)) customEntries.deadlines = [];
   if (!Array.isArray(customEntries.scheduleItems)) customEntries.scheduleItems = [];
 
+  let serverState = {
+    subjects: [],
+    topics: [],
+    deadlines: [],
+    scheduleItems: []
+  };
+
   let activeSubjects = [];
   let activeTopics = [];
   let activeDeadlines = [];
@@ -83,16 +90,128 @@
   let topicById = new Map();
   let graphItemById = new Map();
 
+  function normalizeSubject(s) {
+    return {
+      id: s.id,
+      code: s.code,
+      name: s.name,
+      shortName: s.short_name || s.shortName || s.name,
+      credits: s.credits ?? 3,
+      color: s.color || "#38BDF8"
+    };
+  }
+
+  function normalizeTopic(t) {
+    return {
+      id: t.id,
+      subjectId: t.subject_id || t.subjectId,
+      name: t.name,
+      score: Number(t.score),
+      prerequisites: Array.isArray(t.prerequisites) ? t.prerequisites : [],
+      daysToExam: t.days_to_exam ?? t.daysToExam ?? null,
+      estHours: t.est_hours ?? t.estHours ?? 2.0,
+      summary: t.summary || ""
+    };
+  }
+
+  function normalizeDeadline(d) {
+    return {
+      id: d.id,
+      title: d.title,
+      subjectId: d.subject_id ?? d.subjectId ?? null,
+      dueDate: d.due_date || d.dueDate,
+      time: d.time_label || d.time || "11:59 PM",
+      type: d.type || "Assignment",
+      weight: d.weight || d.type || "",
+      completed: Boolean(d.completed)
+    };
+  }
+
   function rebuildActiveData() {
-    activeSubjects = [...BASE_DATA.subjects, ...customEntries.subjects];
-    activeTopics = [...BASE_DATA.topics, ...customEntries.topics];
-    activeDeadlines = [...BASE_DATA.deadlines, ...customEntries.deadlines];
+    // 1. Merge subjects (BASE + server + custom, deduplicated by id or code/name)
+    const mergedSubjects = [];
+    const subjIndex = new Map();
+
+    function upsertSubjectEntry(raw) {
+      const s = normalizeSubject(raw);
+      const existingIdx = mergedSubjects.findIndex(
+        (m) =>
+          m.id === s.id ||
+          m.code.toLowerCase() === s.code.toLowerCase() ||
+          m.name.toLowerCase() === s.name.toLowerCase()
+      );
+      if (existingIdx >= 0) {
+        subjIndex.set(s.id, mergedSubjects[existingIdx].id);
+      } else {
+        mergedSubjects.push(s);
+        subjIndex.set(s.id, s.id);
+      }
+    }
+
+    BASE_DATA.subjects.forEach(upsertSubjectEntry);
+    serverState.subjects.forEach(upsertSubjectEntry);
+    customEntries.subjects.forEach(upsertSubjectEntry);
+    activeSubjects = mergedSubjects;
+
+    // 2. Merge topics (update existing topic by id or subjectId+name, else append)
+    const mergedTopics = BASE_DATA.topics.map(normalizeTopic);
+
+    function upsertTopicEntry(raw) {
+      const t = normalizeTopic(raw);
+      const resolvedSubjId = subjIndex.get(t.subjectId) || t.subjectId;
+      t.subjectId = resolvedSubjId;
+
+      const existingIdx = mergedTopics.findIndex(
+        (m) =>
+          m.id === t.id ||
+          (m.subjectId === t.subjectId && m.name.toLowerCase() === t.name.toLowerCase())
+      );
+
+      if (existingIdx >= 0) {
+        mergedTopics[existingIdx] = {
+          ...mergedTopics[existingIdx],
+          score: t.score,
+          daysToExam: t.daysToExam ?? mergedTopics[existingIdx].daysToExam,
+          summary: t.summary || mergedTopics[existingIdx].summary
+        };
+      } else {
+        mergedTopics.push(t);
+      }
+    }
+
+    serverState.topics.forEach(upsertTopicEntry);
+    customEntries.topics.forEach(upsertTopicEntry);
+    activeTopics = mergedTopics;
+
+    // 3. Merge deadlines (deduplicating by id)
+    const deadlineMap = new Map();
+    for (const d of [...BASE_DATA.deadlines, ...serverState.deadlines, ...customEntries.deadlines]) {
+      const norm = normalizeDeadline(d);
+      if (norm.subjectId && subjIndex.has(norm.subjectId)) {
+        norm.subjectId = subjIndex.get(norm.subjectId);
+      }
+      deadlineMap.set(norm.id, norm);
+    }
+    activeDeadlines = Array.from(deadlineMap.values());
+
     activeExtracurriculars = Array.isArray(BASE_DATA.extracurricularNodes)
       ? [...BASE_DATA.extracurricularNodes]
       : [];
 
+    const extraSchedule = [
+      ...serverState.scheduleItems.map((item) => ({
+        dayKey: item.day_key || item.dayKey,
+        category: item.category,
+        time: item.time_label || item.time,
+        title: item.title,
+        subjectId: item.subject_id ?? item.subjectId ?? null,
+        meta: item.meta || ""
+      })),
+      ...customEntries.scheduleItems
+    ];
+
     activeWeeklyDays = BASE_DATA.weeklySchedule.days.map((day) => {
-      const extraItems = customEntries.scheduleItems.filter((item) => item.dayKey === day.key);
+      const extraItems = extraSchedule.filter((item) => item.dayKey === day.key);
       return {
         ...day,
         items: [...day.items, ...extraItems]
@@ -688,7 +807,11 @@
 
     container.innerHTML = top3
       .map((d) => {
-        const subjCode = d.subject ? d.subject.code : "GEN";
+        const subjCode = d.subject
+          ? d.subject.code
+          : d.type === "Telegram"
+          ? "Telegram"
+          : "General";
         const isDone = completedDeadlineIds.has(d.id);
         return `
           <label class="pinned-chip ${isDone ? "deadline-done" : ""}">
@@ -960,7 +1083,11 @@
         const dotClass = dl.daysLeft <= 3 ? "dot-red" : dl.daysLeft <= 7 ? "dot-amber" : "dot-zinc";
         const numLabel = dl.daysLeft === 0 ? "0d" : dl.daysLeft > 0 ? `${dl.daysLeft}d` : `-${Math.abs(dl.daysLeft)}d`;
         const unitLabel = dl.daysLeft < 0 ? "overdue" : dl.daysLeft === 0 ? "today" : "left";
-        const subjName = dl.subject ? `${dl.subject.code} • ${dl.subject.shortName}` : "General";
+        const subjName = dl.subject
+          ? `${dl.subject.code} • ${dl.subject.shortName}`
+          : dl.type === "Telegram"
+          ? "Telegram"
+          : "General";
         const isDone = completedDeadlineIds.has(dl.id);
 
         return `
@@ -2503,6 +2630,39 @@
     }
   }
 
+  async function syncFromBackend() {
+    try {
+      const res = await fetch("/api/state");
+      if (!res.ok) return;
+      const data = await res.json();
+
+      serverState = {
+        subjects: Array.isArray(data.subjects) ? data.subjects : [],
+        topics: Array.isArray(data.topics) ? data.topics : [],
+        deadlines: Array.isArray(data.deadlines) ? data.deadlines : [],
+        scheduleItems: Array.isArray(data.scheduleItems) ? data.scheduleItems : []
+      };
+
+      // Ensure any newly synced subjects from Neon are enabled in graph filters
+      for (const s of serverState.subjects) {
+        if (s.id && !activeGraphGroups.has(s.id)) {
+          activeGraphGroups.add(s.id);
+        }
+      }
+
+      // Sync completion state from backend deadlines
+      for (const dl of serverState.deadlines) {
+        if (dl.completed && dl.id) {
+          completedDeadlineIds.add(dl.id);
+        }
+      }
+
+      refreshAllViews();
+    } catch {
+      // Offline / file:// fallback: keep local data.js + localStorage seamlessly
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Bootstrap
   // ---------------------------------------------------------------------------
@@ -2515,5 +2675,6 @@
     initGapFinder();
     initCompare();
     initAddModal();
+    syncFromBackend();
   });
 })();

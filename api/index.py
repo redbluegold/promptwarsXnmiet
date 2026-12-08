@@ -474,7 +474,7 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
     """Parse forwarded Telegram messages into study_deadlines entries."""
     message = payload.get("message") or payload.get("edited_message") or {}
     text = (message.get("text") or "").strip()
-    if not text:
+    if not text or text.startswith("/"):
         return {"ok": True}
 
     default_due = (date.today() + timedelta(days=3)).isoformat()
