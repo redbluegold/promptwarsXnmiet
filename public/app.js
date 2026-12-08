@@ -1225,7 +1225,66 @@
     const autoPlanBtn = document.getElementById("auto-plan-btn");
     const cramToggleBtn = document.getElementById("cram-mode-toggle");
     const clearPlanBtn = document.getElementById("clear-plan-btn");
+    const importTimetableBtn = document.getElementById("import-timetable-btn");
+    const timetableFileInput = document.getElementById("timetable-file-input");
+    const plannerStatusEl = document.getElementById("planner-status-text");
     const cramListEl = document.getElementById("cram-focus-list");
+
+    if (importTimetableBtn && timetableFileInput) {
+      importTimetableBtn.addEventListener("click", () => {
+        timetableFileInput.click();
+      });
+
+      timetableFileInput.addEventListener("change", async () => {
+        const file = timetableFileInput.files && timetableFileInput.files[0];
+        if (!file) return;
+
+        const originalLabel = importTimetableBtn.textContent;
+        importTimetableBtn.disabled = true;
+        importTimetableBtn.textContent = "Importing...";
+        if (plannerStatusEl) {
+          plannerStatusEl.textContent = `Parsing ${file.name} with Gemini AI...`;
+        }
+
+        try {
+          const formData = new FormData();
+          formData.append("file", file);
+
+          const res = await fetch("/api/parse-timetable", {
+            method: "POST",
+            body: formData
+          });
+
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(`Import failed (${res.status}): ${errText.slice(0, 90)}`);
+          }
+
+          const result = await res.json();
+          const importedCount = typeof result.count === "number" ? result.count : 0;
+
+          if (!activeCategories.has("lecture")) {
+            activeCategories.add("lecture");
+            writeStorage(STORAGE_KEYS.categories, JSON.stringify(Array.from(activeCategories)));
+            const lecChip = document.querySelector('#weekly-legend .legend-chip[data-cat="lecture"]');
+            if (lecChip) lecChip.classList.add("active");
+          }
+
+          await syncFromBackend();
+          if (plannerStatusEl) {
+            plannerStatusEl.textContent = `Imported ${importedCount} classes from ${file.name}`;
+          }
+        } catch (err) {
+          if (plannerStatusEl) {
+            plannerStatusEl.textContent = err.message || "Failed to import timetable.";
+          }
+        } finally {
+          importTimetableBtn.disabled = false;
+          importTimetableBtn.textContent = originalLabel;
+          timetableFileInput.value = "";
+        }
+      });
+    }
 
     if (autoPlanBtn) {
       autoPlanBtn.addEventListener("click", () => {

@@ -58,10 +58,6 @@ function scrapeMarksFromDom() {
   }
 
   const tables = Array.from(document.querySelectorAll("table"));
-  if (!tables.length) {
-    return { error: "No marks table found on this page." };
-  }
-
   const scores = [];
 
   for (const table of tables) {
@@ -92,11 +88,19 @@ function scrapeMarksFromDom() {
     }
   }
 
-  if (!scores.length) {
-    return { error: "No valid Subject / Topic / Score rows found in page tables." };
+  if (scores.length > 0) {
+    return { scores };
   }
 
-  return { scores };
+  const rawText = (document.body && document.body.innerText ? document.body.innerText : "")
+    .trim()
+    .slice(0, 15000);
+
+  if (!rawText) {
+    return { error: "No marks table or readable text found on this page." };
+  }
+
+  return { raw_text: rawText };
 }
 
 syncBtn.addEventListener("click", async () => {
@@ -122,14 +126,24 @@ syncBtn.addEventListener("click", async () => {
       throw new Error(scraped.error);
     }
 
-    setStatus("loading", `Syncing ${scraped.scores.length} topics to StudyOS...`);
+    const isAiFallback = Boolean(scraped.raw_text);
+    setStatus(
+      "loading",
+      isAiFallback
+        ? "Extracting marks with Gemini AI..."
+        : `Syncing ${scraped.scores.length} topics to StudyOS...`
+    );
+
+    const requestBody = isAiFallback
+      ? { raw_text: scraped.raw_text }
+      : { scores: scraped.scores };
 
     const response = await fetch(API_ENDPOINT, {
       method: "POST",
       headers: {
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ scores: scraped.scores })
+      body: JSON.stringify(requestBody)
     });
 
     if (!response.ok) {
@@ -138,7 +152,12 @@ syncBtn.addEventListener("click", async () => {
     }
 
     const data = await response.json();
-    const count = typeof data.count === "number" ? data.count : scraped.scores.length;
+    const count =
+      typeof data.count === "number"
+        ? data.count
+        : scraped.scores
+        ? scraped.scores.length
+        : 0;
     setStatus("success", `✓ Synced ${count} topics to StudyOS`);
   } catch (err) {
     setStatus("error", err.message || "Failed to sync scores.");

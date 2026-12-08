@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from contextlib import asynccontextmanager
@@ -10,8 +11,10 @@ from typing import Any
 from uuid import uuid4
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from google import genai
+from google.genai import types
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -20,6 +23,7 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+GEMINI_MODEL = "gemini-2.5-flash"
 
 pool: ConnectionPool | None = None
 
@@ -176,12 +180,54 @@ class ScoreSyncItem(BaseModel):
 
 
 class SyncScoresIn(BaseModel):
-    scores: list[ScoreSyncItem]
+    scores: list[ScoreSyncItem] = Field(default_factory=list)
+    raw_text: str | None = None
+
+
+DAY_NAME_TO_KEY = {
+    "monday": "mon",
+    "mon": "mon",
+    "tuesday": "tue",
+    "tue": "tue",
+    "tues": "tue",
+    "wednesday": "wed",
+    "wed": "wed",
+    "thursday": "thu",
+    "thu": "thu",
+    "thur": "thu",
+    "thurs": "thu",
+    "friday": "fri",
+    "fri": "fri",
+    "saturday": "sat",
+    "sat": "sat",
+    "sunday": "sun",
+    "sun": "sun",
+}
 
 
 def _slugify(value: str) -> str:
     cleaned = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
     return cleaned[:40] or "item"
+
+
+def get_gemini_client() -> genai.Client:
+    """Return an initialized Gemini API client using GEMINI_API_KEY."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="GEMINI_API_KEY is not configured.",
+        )
+    return genai.Client(api_key=api_key)
+
+
+def _parse_gemini_json(text: str) -> Any:
+    """Parse strict JSON from Gemini output, stripping optional markdown fences."""
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
 
 
 # ---------------------------------------------------------------------------
@@ -393,12 +439,66 @@ def save_preference(key: str, payload: PreferenceIn) -> dict[str, Any]:
 
 @app.post("/api/sync-scores")
 def sync_scores(payload: SyncScoresIn) -> dict[str, Any]:
-    """Upsert synced topic mastery scores (and missing subjects) into Neon Postgres."""
+    """Upsert structured scores or Gemini-extracted raw_text scores into Neon Postgres."""
     db = get_pool()
+    items_to_sync: list[ScoreSyncItem] = list(payload.scores)
+
+    if payload.raw_text and payload.raw_text.strip():
+        client = get_gemini_client()
+        prompt = (
+            "Extract all academic subjects, topics, and test scores/percentages from the following messy webpage text. "
+            "Return ONLY a valid JSON array where each element has exact keys: "
+            '"subject" (string), "topic" (string), "score" (integer 0-100), and "days_to_exam" (integer >= 1, default 7). '
+            "If marks are a fraction like 18/25, convert to percentage 0-100. If no scores exist, return [].\n\n"
+            f"WEBPAGE TEXT:\n{payload.raw_text.strip()[:15000]}"
+        )
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                ),
+            )
+            extracted = _parse_gemini_json(response.text or "[]")
+            if isinstance(extracted, list):
+                for entry in extracted:
+                    if not isinstance(entry, dict):
+                        continue
+                    subj = str(entry.get("subject") or "").strip()
+                    topic = str(entry.get("topic") or "").strip()
+                    if not subj or not topic:
+                        continue
+                    try:
+                        score_val = int(round(float(entry.get("score", 0))))
+                    except (TypeError, ValueError):
+                        continue
+                    score_val = max(0, min(100, score_val))
+                    try:
+                        days_val = max(1, int(entry.get("days_to_exam") or 7))
+                    except (TypeError, ValueError):
+                        days_val = 7
+                    items_to_sync.append(
+                        ScoreSyncItem(
+                            subject=subj,
+                            topic=topic,
+                            score=score_val,
+                            days_to_exam=days_val,
+                        )
+                    )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Gemini score extraction failed: {exc}",
+            ) from exc
+
     synced_count = 0
 
     with db.connection() as conn:
-        for item in payload.scores:
+        for item in items_to_sync:
             subj_label = item.subject.strip()
             topic_label = item.topic.strip()
             if not subj_label or not topic_label:
@@ -548,3 +648,100 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
         conn.commit()
 
     return {"ok": True}
+
+
+@app.post("/api/parse-timetable")
+async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Extract class/lecture schedule items from an uploaded timetable PDF or image via Gemini."""
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    mime_type = (file.content_type or "").strip().lower()
+    if not mime_type or mime_type == "application/octet-stream":
+        filename = (file.filename or "").lower()
+        if filename.endswith(".pdf"):
+            mime_type = "application/pdf"
+        elif filename.endswith(".png"):
+            mime_type = "image/png"
+        elif filename.endswith(".webp"):
+            mime_type = "image/webp"
+        else:
+            mime_type = "image/jpeg"
+
+    client = get_gemini_client()
+    prompt = (
+        "Extract every class, lecture, lab, or tutorial session from this timetable. "
+        "Return ONLY a valid JSON array where each object has exact keys: "
+        '"title" (string), "day" (full weekday name like "Monday"), '
+        '"start_time" (24h HH:MM like "09:00"), and "end_time" (24h HH:MM like "10:00"). '
+        "If no schedule items are found, return []."
+    )
+
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[
+                types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        extracted = _parse_gemini_json(response.text or "[]")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gemini timetable parsing failed: {exc}",
+        ) from exc
+
+    if not isinstance(extracted, list):
+        raise HTTPException(status_code=502, detail="Unexpected Gemini response format.")
+
+    db = get_pool()
+    imported_items: list[dict[str, Any]] = []
+
+    with db.connection() as conn:
+        for entry in extracted:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            day_raw = str(entry.get("day") or "").strip().lower()
+            day_key = DAY_NAME_TO_KEY.get(day_raw)
+            start_time = str(entry.get("start_time") or "").strip()
+            end_time = str(entry.get("end_time") or "").strip()
+
+            if not title or not day_key or not start_time or not end_time:
+                continue
+
+            time_label = f"{start_time}–{end_time}"
+            item_id = f"sched_ai_{uuid4().hex[:8]}"
+            row = conn.execute(
+                """
+                INSERT INTO study_schedule_items (id, day_key, category, time_label, title, subject_id, meta)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    item_id,
+                    day_key,
+                    "lecture",
+                    time_label,
+                    title[:80],
+                    None,
+                    "Imported via Gemini",
+                ),
+            ).fetchone()
+            imported_items.append(row)
+
+        conn.commit()
+
+    return {
+        "status": "imported",
+        "count": len(imported_items),
+        "items": imported_items,
+    }
