@@ -6,10 +6,11 @@ import json
 import os
 import re
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,6 +25,7 @@ load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 GEMINI_MODEL = "gemini-2.5-flash"
+IST = timezone(timedelta(hours=5, minutes=30))
 
 pool: ConnectionPool | None = None
 
@@ -569,38 +571,44 @@ def sync_scores(payload: SyncScoresIn) -> dict[str, Any]:
     return {"status": "synced", "count": synced_count}
 
 
-@app.post("/api/telegram")
-def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
-    """Parse forwarded Telegram messages into study_deadlines entries."""
-    message = payload.get("message") or payload.get("edited_message") or {}
-    text = (message.get("text") or "").strip()
-    if not text or text.startswith("/"):
-        return {"ok": True}
+def send_telegram_reply(chat_id: int | None, text: str) -> None:
+    """Send a Markdown reply back to a Telegram chat, failing silently if unconfigured."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or chat_id is None:
+        return
+    try:
+        httpx.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"},
+            timeout=5.0,
+        )
+    except Exception:
+        pass
 
-    default_due = (date.today() + timedelta(days=3)).isoformat()
+
+def _basic_parse_telegram_deadline(text: str, today_ist: date) -> tuple[str, str | None, str]:
+    """Fallback regex/pipe parser when Gemini is unavailable or fails."""
+    default_due = (today_ist + timedelta(days=3)).isoformat()
     due_date = default_due
-    subject_id: str | None = None
+    subject_hint: str | None = None
     title = text
 
-    # Format 1: "Deadline: <title> | <subject> | <YYYY-MM-DD>"
     stripped = re.sub(r"^deadline\s*:\s*", "", text, flags=re.IGNORECASE).strip()
     if "|" in stripped:
         parts = [p.strip() for p in stripped.split("|") if p.strip()]
         if parts:
             title = parts[0]
         if len(parts) >= 2:
-            subject_hint = parts[1]
             date_in_part = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", parts[1])
             if date_in_part and len(parts) == 2:
                 due_date = date_in_part.group(1)
             else:
-                subject_id = subject_hint
+                subject_hint = parts[1]
         if len(parts) >= 3:
             date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", parts[2])
             if date_match:
                 due_date = date_match.group(1)
     else:
-        # Format 2: Any text containing a YYYY-MM-DD date
         date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", stripped)
         if date_match:
             due_date = date_match.group(1)
@@ -610,12 +618,138 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
         else:
             title = stripped
 
-    title = title[:120] or "Telegram Task"
+    return (title[:120] or "Telegram Task"), subject_hint, due_date
+
+
+@app.post("/api/telegram")
+def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
+    """Handle /today summary command or parse forwarded messages into study_deadlines."""
+    message = payload.get("message") or payload.get("edited_message") or {}
+    text = (message.get("text") or "").strip()
+    chat_id = (message.get("chat") or {}).get("id")
+
+    if not text:
+        return {"ok": True}
+
+    now_ist = datetime.now(IST)
+    today_ist = now_ist.date()
+
+    # 1. /today command
+    if text.lower().startswith("/today"):
+        day_key = now_ist.strftime("%a").lower()[:3]
+        day_name = now_ist.strftime("%A, %b %d")
+
+        db = get_pool()
+        with db.connection() as conn:
+            classes = conn.execute(
+                """
+                SELECT title, time_label FROM study_schedule_items
+                WHERE day_key = %s
+                ORDER BY time_label ASC
+                """,
+                (day_key,),
+            ).fetchall()
+
+            deadlines = conn.execute(
+                """
+                SELECT title, due_date::text AS due_date
+                FROM study_deadlines
+                WHERE completed = FALSE AND due_date >= %s
+                ORDER BY due_date ASC
+                LIMIT 3
+                """,
+                (today_ist.isoformat(),),
+            ).fetchall()
+
+            weakest = conn.execute(
+                """
+                SELECT t.name, t.score, s.code
+                FROM study_topics t
+                LEFT JOIN study_subjects s ON s.id = t.subject_id
+                ORDER BY t.score ASC
+                LIMIT 1
+                """
+            ).fetchone()
+
+        lines = [f"📅 *StudyOS Today ({day_name})*", ""]
+
+        lines.append("*Today's Classes:*")
+        if classes:
+            for c in classes:
+                lines.append(f"• `{c['time_label']}` — {c['title']}")
+        else:
+            lines.append("• No synced classes scheduled today")
+
+        lines.append("")
+        lines.append("*Next Deadlines:*")
+        if deadlines:
+            for d in deadlines:
+                lines.append(f"• `{d['due_date']}` — {d['title']}")
+        else:
+            lines.append("• No upcoming deadlines")
+
+        lines.append("")
+        lines.append("*Weakest Topic to Revise:*")
+        if weakest:
+            code_prefix = f"{weakest['code']} • " if weakest.get("code") else ""
+            lines.append(f"• {code_prefix}*{weakest['name']}* ({weakest['score']}%)")
+        else:
+            lines.append("• No topics synced yet")
+
+        send_telegram_reply(chat_id, "\n".join(lines))
+        return {"ok": True}
+
+    # 2. Ignore other slash bot commands (e.g. /start)
+    if text.startswith("/"):
+        return {"ok": True}
+
+    # 3. Parse messy group-chat / forwarded message with Gemini (fallback to basic parser)
+    title: str | None = None
+    subject_hint: str | None = None
+    due_date: str | None = None
+
+    try:
+        client = get_gemini_client()
+        prompt = (
+            f"Today's date in IST is {today_ist.isoformat()} ({now_ist.strftime('%A')}). "
+            "Extract the task/deadline from this student message. "
+            'Return ONLY valid JSON with exact keys: "title" (concise string), '
+            '"subject" (subject name/code or "General"), and "due_date" ("YYYY-MM-DD"). '
+            "Resolve relative dates like 'this Friday' or 'tomorrow' using today's IST date.\n\n"
+            f"MESSAGE:\n{text}"
+        )
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        parsed = _parse_gemini_json(response.text or "{}")
+        if isinstance(parsed, dict):
+            raw_title = str(parsed.get("title") or "").strip()
+            raw_subj = str(parsed.get("subject") or "").strip()
+            raw_date = str(parsed.get("due_date") or "").strip()
+            if raw_title:
+                title = raw_title[:120]
+            if raw_subj and raw_subj.lower() != "general":
+                subject_hint = raw_subj
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+                due_date = raw_date
+    except Exception:
+        pass
+
+    if not title or not due_date:
+        fb_title, fb_subj, fb_date = _basic_parse_telegram_deadline(text, today_ist)
+        title = title or fb_title
+        subject_hint = subject_hint or fb_subj
+        due_date = due_date or fb_date
 
     db = get_pool()
     with db.connection() as conn:
         resolved_subject_id: str | None = None
-        if subject_id:
+        if subject_hint:
             row = conn.execute(
                 """
                 SELECT id FROM study_subjects
@@ -625,7 +759,7 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
                    OR LOWER(name) = LOWER(%s)
                 LIMIT 1
                 """,
-                (subject_id, subject_id, subject_id, subject_id),
+                (subject_hint, subject_hint, subject_hint, subject_hint),
             ).fetchone()
             resolved_subject_id = row["id"] if row else None
 
@@ -646,6 +780,12 @@ def telegram_webhook(payload: dict[str, Any]) -> dict[str, bool]:
             ),
         )
         conn.commit()
+
+    subject_display = subject_hint or "General"
+    send_telegram_reply(
+        chat_id,
+        f"✅ Saved to StudyOS:\n*{title}* ({subject_display})\nDue: {due_date}",
+    )
 
     return {"ok": True}
 
