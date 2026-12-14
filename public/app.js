@@ -15,24 +15,27 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Storage Helpers
+  // Per-User Local Storage Engine
   // ---------------------------------------------------------------------------
+  const USERS_KEY = "studyos_users";
+  const ACTIVE_USER_KEY = "studyos_active_user";
+
   const STORAGE_KEYS = {
-    name: "studyos_student_name",
-    overviewMode: "studyos_overview_mode",
-    categories: "studyos_active_categories",
-    completedDeadlines: "studyos_completed_deadlines",
-    graphFilters: "studyos_graph_filters",
-    flowSubject: "studyos_flow_subject",
-    compareLeft: "studyos_compare_left",
-    compareRight: "studyos_compare_right",
-    customEntries: "studyos_custom_entries",
-    autoPlannedBlocks: "studyos_auto_planned_blocks",
-    cramMode: "studyos_cram_mode",
-    deadlinesPanelOpen: "studyos_deadlines_panel"
+    name: "name",
+    program: "program",
+    overviewMode: "overviewMode",
+    categories: "categories",
+    completedDeadlines: "completedDeadlines",
+    graphFilters: "graphFilters",
+    flowSubject: "flowSubject",
+    compareLeft: "compareLeft",
+    compareRight: "compareRight",
+    customEntries: "__customEntries__",
+    autoPlannedBlocks: "autoPlannedBlocks",
+    cramMode: "cramMode"
   };
 
-  function readStorage(key, fallback) {
+  function readRawStorage(key, fallback = null) {
     try {
       const val = localStorage.getItem(key);
       return val !== null ? val : fallback;
@@ -41,7 +44,7 @@
     }
   }
 
-  function writeStorage(key, value) {
+  function writeRawStorage(key, value) {
     try {
       localStorage.setItem(key, value);
     } catch {
@@ -49,36 +52,137 @@
     }
   }
 
-  function readJsonStorage(key, fallback) {
-    const raw = readStorage(key, null);
-    if (raw === null) return fallback;
+  function removeRawStorage(key) {
     try {
-      return JSON.parse(raw);
+      localStorage.removeItem(key);
     } catch {
-      return fallback;
+      // Ignore storage errors
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Reactive Merged Data Layer (Base data.js + localStorage custom entries)
-  // ---------------------------------------------------------------------------
-  let customEntries = readJsonStorage(STORAGE_KEYS.customEntries, {
-    subjects: [],
-    topics: [],
-    deadlines: [],
-    scheduleItems: []
-  });
+  function readUsers() {
+    try {
+      const raw = readRawStorage(USERS_KEY, "[]");
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
 
-  if (!Array.isArray(customEntries.subjects)) customEntries.subjects = [];
-  if (!Array.isArray(customEntries.topics)) customEntries.topics = [];
-  if (!Array.isArray(customEntries.deadlines)) customEntries.deadlines = [];
-  if (!Array.isArray(customEntries.scheduleItems)) customEntries.scheduleItems = [];
+  function writeUsers(users) {
+    writeRawStorage(USERS_KEY, JSON.stringify(users));
+  }
 
-  let serverState = {
-    subjects: [],
-    topics: [],
-    deadlines: [],
-    scheduleItems: []
+  function createBlankUserData(user) {
+    return {
+      deadlines: [],
+      schedule_items: [],
+      subjects: [],
+      topics: [],
+      syncedIds: [],
+      preferences: {
+        name: user ? user.name : BASE_DATA.student.defaultName,
+        program: user && user.branch && user.semester
+          ? `${user.branch} • ${user.semester}`
+          : BASE_DATA.student.program,
+        overviewMode: "weekly",
+        categories: ["lecture", "deadline", "study", "extracurricular"],
+        completedDeadlines: [],
+        graphFilters: [],
+        flowSubject: "",
+        compareLeft: "",
+        compareRight: "",
+        autoPlannedBlocks: [],
+        cramMode: false
+      }
+    };
+  }
+
+  function getUserDataKey(userId) {
+    return `studyos_data_${userId}`;
+  }
+
+  function loadUserData(userId, userObj = null) {
+    if (!userId) return createBlankUserData(userObj);
+    try {
+      const raw = readRawStorage(getUserDataKey(userId), null);
+      if (!raw) return createBlankUserData(userObj);
+      const parsed = JSON.parse(raw);
+      const base = createBlankUserData(userObj);
+      return {
+        deadlines: Array.isArray(parsed.deadlines) ? parsed.deadlines : [],
+        schedule_items: Array.isArray(parsed.schedule_items) ? parsed.schedule_items : [],
+        subjects: Array.isArray(parsed.subjects) ? parsed.subjects : [],
+        topics: Array.isArray(parsed.topics) ? parsed.topics : [],
+        syncedIds: Array.isArray(parsed.syncedIds) ? parsed.syncedIds : [],
+        preferences: { ...base.preferences, ...(parsed.preferences || {}) }
+      };
+    } catch {
+      return createBlankUserData(userObj);
+    }
+  }
+
+  function saveUserData(userId, data) {
+    if (!userId) return;
+    writeRawStorage(getUserDataKey(userId), JSON.stringify(data));
+  }
+
+  let activeUserId = readRawStorage(ACTIVE_USER_KEY, "") || "";
+  let activeUser = readUsers().find((u) => u.id === activeUserId) || null;
+  if (!activeUser) activeUserId = "";
+  let currentUserData = loadUserData(activeUserId, activeUser);
+
+  function readStorage(key, fallback) {
+    if (!activeUserId) return fallback;
+    const prefs = currentUserData.preferences || {};
+    if (Object.prototype.hasOwnProperty.call(prefs, key)) {
+      const val = prefs[key];
+      if (val === null || val === undefined) return fallback;
+      return typeof val === "string" ? val : JSON.stringify(val);
+    }
+    return fallback;
+  }
+
+  function writeStorage(key, value) {
+    if (!activeUserId) return;
+    if (key === STORAGE_KEYS.customEntries) {
+      currentUserData.subjects = customEntries.subjects;
+      currentUserData.topics = customEntries.topics;
+      currentUserData.deadlines = customEntries.deadlines;
+      currentUserData.schedule_items = customEntries.scheduleItems;
+      saveUserData(activeUserId, currentUserData);
+      return;
+    }
+    let parsedVal = value;
+    if (typeof value === "string" && (value.startsWith("[") || value.startsWith("{") || value === "true" || value === "false")) {
+      try {
+        parsedVal = JSON.parse(value);
+      } catch {
+        parsedVal = value;
+      }
+    }
+    currentUserData.preferences[key] = parsedVal;
+    saveUserData(activeUserId, currentUserData);
+  }
+
+  function readJsonStorage(key, fallback) {
+    if (!activeUserId) return fallback;
+    const prefs = currentUserData.preferences || {};
+    if (Object.prototype.hasOwnProperty.call(prefs, key)) {
+      return prefs[key] !== undefined ? prefs[key] : fallback;
+    }
+    return fallback;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reactive Per-User Data Layer (Isolated per studyos_data_<userId>)
+  // ---------------------------------------------------------------------------
+  let customEntries = {
+    subjects: currentUserData.subjects,
+    topics: currentUserData.topics,
+    deadlines: currentUserData.deadlines,
+    scheduleItems: currentUserData.schedule_items
   };
 
   let activeSubjects = [];
@@ -128,7 +232,6 @@
   }
 
   function rebuildActiveData() {
-    // 1. Merge subjects (server + custom, no auto-seeded mock data)
     const mergedSubjects = [];
     const subjIndex = new Map();
 
@@ -148,11 +251,9 @@
       }
     }
 
-    serverState.subjects.forEach(upsertSubjectEntry);
     customEntries.subjects.forEach(upsertSubjectEntry);
     activeSubjects = mergedSubjects;
 
-    // 2. Merge topics (server + custom, updating matching topic by id or subjectId+name)
     const mergedTopics = [];
 
     function upsertTopicEntry(raw) {
@@ -178,13 +279,11 @@
       }
     }
 
-    serverState.topics.forEach(upsertTopicEntry);
     customEntries.topics.forEach(upsertTopicEntry);
     activeTopics = mergedTopics;
 
-    // 3. Merge deadlines (server + custom, deduplicating by id)
     const deadlineMap = new Map();
-    for (const d of [...serverState.deadlines, ...customEntries.deadlines]) {
+    for (const d of customEntries.deadlines) {
       const norm = normalizeDeadline(d);
       if (norm.subjectId && subjIndex.has(norm.subjectId)) {
         norm.subjectId = subjIndex.get(norm.subjectId);
@@ -195,17 +294,14 @@
 
     activeExtracurriculars = [];
 
-    const extraSchedule = [
-      ...serverState.scheduleItems.map((item) => ({
-        dayKey: item.day_key || item.dayKey,
-        category: item.category,
-        time: item.time_label || item.time,
-        title: item.title,
-        subjectId: item.subject_id ?? item.subjectId ?? null,
-        meta: item.meta || ""
-      })),
-      ...customEntries.scheduleItems
-    ];
+    const extraSchedule = customEntries.scheduleItems.map((item) => ({
+      dayKey: item.day_key || item.dayKey,
+      category: item.category,
+      time: item.time_label || item.time,
+      title: item.title,
+      subjectId: item.subject_id ?? item.subjectId ?? null,
+      meta: item.meta || ""
+    }));
 
     const emptyWeekDays = [
       { key: "mon", label: "Mon" },
@@ -660,19 +756,11 @@
   // 1. Sticky Navbar & Hero Section
   // ---------------------------------------------------------------------------
   function initStickyNav() {
-    const hero = document.getElementById("hero");
     const nav = document.getElementById("sticky-nav");
     const navLinks = Array.from(document.querySelectorAll(".nav-link"));
 
-    if (hero && nav && "IntersectionObserver" in window) {
-      const heroObserver = new IntersectionObserver(
-        (entries) => {
-          const entry = entries[0];
-          nav.classList.toggle("visible", !entry.isIntersecting);
-        },
-        { threshold: 0.12 }
-      );
-      heroObserver.observe(hero);
+    if (nav && activeUserId) {
+      nav.classList.add("visible");
     }
 
     const sectionIds = ["weekly-overview", "knowledge-graph", "study-flow", "gap-finder", "compare"];
@@ -697,6 +785,26 @@
 
   function refreshHeroStatus() {
     const statusText = document.getElementById("hero-status-text");
+    const programEl = document.getElementById("hero-program");
+    const nameDisplay = document.getElementById("student-name-display");
+    const userAvatar = document.getElementById("active-user-avatar");
+    const userNamePill = document.getElementById("active-user-name");
+    const popoverDesc = document.getElementById("popover-desc");
+
+    const displayName =
+      readStorage(STORAGE_KEYS.name, activeUser ? activeUser.name : BASE_DATA.student.defaultName) ||
+      BASE_DATA.student.defaultName;
+
+    if (nameDisplay) nameDisplay.textContent = displayName;
+    if (userNamePill) userNamePill.textContent = displayName;
+    if (userAvatar) userAvatar.textContent = displayName.trim().charAt(0).toUpperCase() || "S";
+    if (programEl) {
+      programEl.textContent = readStorage(STORAGE_KEYS.program, BASE_DATA.student.program);
+    }
+    if (popoverDesc && activeUser) {
+      popoverDesc.textContent = `All schedule, score, and deadline data for ${displayName} is stored privately in this browser under studyos_data_${activeUser.id}.`;
+    }
+
     if (!statusText) return;
 
     const criticalTopicsCount = activeTopics.filter((t) => t.score < 65).length;
@@ -2583,45 +2691,619 @@
     }
   }
 
-  let lastServerStateSnapshot = "";
+  let toastTimer = null;
 
+  function showToast(message) {
+    const toast = document.getElementById("studyos-toast");
+    if (!toast) return;
+    toast.textContent = message;
+    toast.classList.remove("hidden");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast.classList.add("hidden");
+    }, 3600);
+  }
+
+  function loadActiveProfileIntoMemory(user) {
+    activeUser = user;
+    activeUserId = user ? user.id : "";
+    currentUserData = loadUserData(activeUserId, activeUser);
+
+    customEntries = {
+      subjects: currentUserData.subjects,
+      topics: currentUserData.topics,
+      deadlines: currentUserData.deadlines,
+      scheduleItems: currentUserData.schedule_items
+    };
+
+    const prefs = currentUserData.preferences || {};
+    activeCategories = new Set(
+      Array.isArray(prefs.categories)
+        ? prefs.categories
+        : ["lecture", "deadline", "study", "extracurricular"]
+    );
+    completedDeadlineIds.clear();
+    if (Array.isArray(prefs.completedDeadlines)) {
+      prefs.completedDeadlines.forEach((id) => completedDeadlineIds.add(id));
+    }
+
+    activeGraphGroups.clear();
+    if (Array.isArray(prefs.graphFilters) && prefs.graphFilters.length > 0) {
+      prefs.graphFilters.forEach((k) => activeGraphGroups.add(k));
+    } else {
+      currentUserData.subjects.forEach((s) => activeGraphGroups.add(s.id));
+    }
+
+    autoPlannedBlocks = Array.isArray(prefs.autoPlannedBlocks) ? prefs.autoPlannedBlocks : [];
+    cramModeEnabled = prefs.cramMode === true;
+    selectedNodeId = null;
+
+    document.querySelectorAll("#weekly-legend .legend-chip").forEach((chip) => {
+      chip.classList.toggle("active", activeCategories.has(chip.dataset.cat));
+    });
+  }
+
+  function showLoginScreen() {
+    const loginScreen = document.getElementById("login-screen");
+    const appMain = document.getElementById("app-main");
+    const stickyNav = document.getElementById("sticky-nav");
+    const popover = document.getElementById("privacy-popover");
+
+    if (popover) popover.classList.add("hidden");
+    if (stickyNav) {
+      stickyNav.classList.add("hidden");
+      stickyNav.classList.remove("visible");
+    }
+    if (appMain) appMain.classList.add("hidden");
+    if (loginScreen) loginScreen.classList.remove("hidden");
+
+    renderSavedProfiles();
+  }
+
+  function showDashboardForUser(user) {
+    const loginScreen = document.getElementById("login-screen");
+    const appMain = document.getElementById("app-main");
+    const stickyNav = document.getElementById("sticky-nav");
+
+    loadActiveProfileIntoMemory(user);
+    if (loginScreen) loginScreen.classList.add("hidden");
+    if (appMain) appMain.classList.remove("hidden");
+    if (stickyNav) {
+      stickyNav.classList.remove("hidden");
+      stickyNav.classList.add("visible");
+    }
+
+    refreshAllViews();
+    if (visNetwork) {
+      setTimeout(() => fitGraphWithinLimits(false), 120);
+    }
+
+    if (!user.onboardingComplete) {
+      openOnboardingWizard();
+    }
+  }
+
+  function renderSavedProfiles() {
+    const wrap = document.getElementById("saved-profiles-wrap");
+    const list = document.getElementById("saved-profiles-list");
+    if (!wrap || !list) return;
+
+    const users = readUsers();
+    if (!users.length) {
+      wrap.classList.add("hidden");
+      list.innerHTML = "";
+      return;
+    }
+
+    wrap.classList.remove("hidden");
+    list.innerHTML = users
+      .map((u) => {
+        const initial = (u.name || "S").trim().charAt(0).toUpperCase();
+        return `
+          <button type="button" class="profile-chip" data-user-id="${escapeHtml(u.id)}">
+            <span class="user-avatar" aria-hidden="true">${escapeHtml(initial)}</span>
+            <span>${escapeHtml(u.name)}</span>
+            <span class="profile-chip-meta">${escapeHtml(u.email)}</span>
+          </button>
+        `;
+      })
+      .join("");
+  }
+
+  function initLoginScreen() {
+    const form = document.getElementById("login-form");
+    const nameInput = document.getElementById("login-name");
+    const emailInput = document.getElementById("login-email");
+    const errorEl = document.getElementById("login-error");
+    const savedList = document.getElementById("saved-profiles-list");
+
+    if (form) {
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (errorEl) errorEl.classList.add("hidden");
+
+        const fullName = (nameInput.value || "").trim();
+        const emailOrId = (emailInput.value || "").trim();
+
+        if (!fullName || !emailOrId) {
+          if (errorEl) {
+            errorEl.textContent = "Please enter both your Full Name and Email or Student ID.";
+            errorEl.classList.remove("hidden");
+          }
+          return;
+        }
+
+        const slug = emailOrId
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 32);
+        const userId = `user_${slug || "local"}`;
+
+        const users = readUsers();
+        let user = users.find((u) => u.id === userId);
+
+        if (!user) {
+          user = {
+            id: userId,
+            name: fullName,
+            email: emailOrId,
+            createdAt: new Date().toISOString(),
+            onboardingComplete: false
+          };
+          users.push(user);
+          writeUsers(users);
+          saveUserData(user.id, createBlankUserData(user));
+        } else {
+          user.name = fullName;
+          writeUsers(users);
+        }
+
+        writeRawStorage(ACTIVE_USER_KEY, user.id);
+        nameInput.value = "";
+        emailInput.value = "";
+        showDashboardForUser(user);
+      });
+    }
+
+    if (savedList) {
+      savedList.addEventListener("click", (e) => {
+        const chip = e.target.closest(".profile-chip");
+        if (!chip) return;
+        const users = readUsers();
+        const user = users.find((u) => u.id === chip.dataset.userId);
+        if (!user) return;
+        writeRawStorage(ACTIVE_USER_KEY, user.id);
+        showDashboardForUser(user);
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // First-Login Timetable & Schedule Onboarding Wizard
+  // ---------------------------------------------------------------------------
+  let currentOnbStep = 1;
+
+  function setOnboardingStep(step) {
+    currentOnbStep = step;
+    const badge = document.getElementById("onb-step-badge");
+    const backBtn = document.getElementById("onb-back-btn");
+    const nextBtn = document.getElementById("onb-next-btn");
+    const genBtn = document.getElementById("onb-generate-btn");
+    const errEl = document.getElementById("onb-error");
+
+    if (errEl) errEl.classList.add("hidden");
+    if (badge) badge.textContent = `Step ${step} of 3`;
+
+    document.querySelectorAll("#onboarding-modal .onb-step").forEach((el) => {
+      el.classList.toggle("hidden", Number(el.dataset.step) !== step);
+    });
+
+    if (backBtn) backBtn.classList.toggle("hidden", step === 1);
+    if (nextBtn) nextBtn.classList.toggle("hidden", step === 3);
+    if (genBtn) genBtn.classList.toggle("hidden", step !== 3);
+  }
+
+  function openOnboardingWizard() {
+    const backdrop = document.getElementById("onboarding-backdrop");
+    if (!backdrop) return;
+    setOnboardingStep(1);
+    backdrop.classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+  }
+
+  function closeOnboardingWizard() {
+    const backdrop = document.getElementById("onboarding-backdrop");
+    if (!backdrop) return;
+    backdrop.classList.add("hidden");
+    document.body.style.overflow = "";
+  }
+
+  function markUserOnboardingComplete(branch, semester) {
+    if (!activeUserId) return;
+    const users = readUsers();
+    const idx = users.findIndex((u) => u.id === activeUserId);
+    if (idx >= 0) {
+      users[idx].onboardingComplete = true;
+      if (branch) users[idx].branch = branch;
+      if (semester) users[idx].semester = semester;
+      activeUser = users[idx];
+      writeUsers(users);
+    }
+  }
+
+  function initOnboardingWizard() {
+    const skipBtn = document.getElementById("onboarding-skip-btn");
+    const backBtn = document.getElementById("onb-back-btn");
+    const nextBtn = document.getElementById("onb-next-btn");
+    const genBtn = document.getElementById("onb-generate-btn");
+    const starterChips = document.getElementById("onb-starter-chips");
+    const subjectsInput = document.getElementById("onb-subjects");
+    const errEl = document.getElementById("onb-error");
+
+    if (starterChips && subjectsInput) {
+      starterChips.addEventListener("click", (e) => {
+        const chip = e.target.closest(".starter-chip");
+        if (!chip) return;
+        const subj = chip.dataset.subj;
+        const current = subjectsInput.value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+        const exists = current.some((c) => c.toLowerCase() === subj.toLowerCase());
+        if (exists) {
+          const filtered = current.filter((c) => c.toLowerCase() !== subj.toLowerCase());
+          subjectsInput.value = filtered.join(", ");
+          chip.classList.remove("selected");
+        } else {
+          current.push(subj);
+          subjectsInput.value = current.join(", ");
+          chip.classList.add("selected");
+        }
+      });
+    }
+
+    if (skipBtn) {
+      skipBtn.addEventListener("click", () => {
+        markUserOnboardingComplete();
+        closeOnboardingWizard();
+      });
+    }
+
+    if (backBtn) {
+      backBtn.addEventListener("click", () => {
+        if (currentOnbStep > 1) setOnboardingStep(currentOnbStep - 1);
+      });
+    }
+
+    if (nextBtn) {
+      nextBtn.addEventListener("click", () => {
+        if (currentOnbStep === 1) {
+          const rawSubj = (subjectsInput ? subjectsInput.value : "").trim();
+          if (!rawSubj) {
+            if (errEl) {
+              errEl.textContent = "Add at least one subject (or click a starter chip above).";
+              errEl.classList.remove("hidden");
+            }
+            return;
+          }
+        }
+        if (currentOnbStep < 3) setOnboardingStep(currentOnbStep + 1);
+      });
+    }
+
+    if (genBtn) {
+      genBtn.addEventListener("click", () => {
+        if (!activeUserId) return;
+
+        const branch = (document.getElementById("onb-branch")?.value || "B.Tech CSE").trim();
+        const semester = (document.getElementById("onb-semester")?.value || "Semester 1").trim();
+        const rawSubjects = (subjectsInput?.value || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const subjectNames = rawSubjects.length
+          ? rawSubjects
+          : ["Engineering Maths", "C Programming", "Electrical"];
+
+        const checkedDays = Array.from(
+          document.querySelectorAll('#onb-college-days input[type="checkbox"]:checked')
+        ).map((el) => el.value);
+        const collegeDays = checkedDays.length ? checkedDays : ["mon", "tue", "wed", "thu", "fri"];
+
+        const startStr = document.getElementById("onb-college-start")?.value || "09:00";
+        const endStr = document.getElementById("onb-college-end")?.value || "16:00";
+        const studySlot = document.getElementById("onb-study-slot")?.value || "18:00–20:00";
+        const focusMode =
+          document.querySelector('input[name="onb-focus"]:checked')?.value || "Regular Classes";
+        const examTitle = (document.getElementById("onb-exam-title")?.value || "").trim();
+        const examDate = document.getElementById("onb-exam-date")?.value || "";
+
+        // Reset current user's collections before populating starter format
+        const baseScoreA =
+          focusMode === "End-Sem Exams" ? 54 : focusMode === "Unit Test Prep" ? 60 : 74;
+        const baseScoreB =
+          focusMode === "End-Sem Exams" ? 61 : focusMode === "Unit Test Prep" ? 66 : 80;
+
+        const newSubjects = [];
+        const newTopics = [];
+        const newSchedule = [];
+        const newDeadlines = [];
+
+        subjectNames.forEach((name, idx) => {
+          const code =
+            name
+              .replace(/[^a-zA-Z0-9]/g, "")
+              .slice(0, 4)
+              .toUpperCase() +
+            (101 + idx);
+          const subjId = slugifyId("subj", name);
+
+          newSubjects.push({
+            id: subjId,
+            code,
+            name,
+            shortName: name.length > 18 ? name.slice(0, 18).trim() : name,
+            credits: 4,
+            color: "#38BDF8"
+          });
+
+          const foundId = slugifyId("topic", `${name}_core`);
+          const advId = slugifyId("topic", `${name}_app`);
+          newTopics.push(
+            {
+              id: foundId,
+              subjectId: subjId,
+              name: `${name} Foundations`,
+              score: baseScoreA,
+              prerequisites: [],
+              estHours: 2.0,
+              summary: `Core fundamentals for ${name}.`
+            },
+            {
+              id: advId,
+              subjectId: subjId,
+              name: `${name} Problem Solving`,
+              score: baseScoreB,
+              prerequisites: [foundId],
+              estHours: 2.5,
+              summary: `Applied problem sets for ${name}.`
+            }
+          );
+
+          activeGraphGroups.add(subjId);
+        });
+
+        // Distribute subjects across selected college days within college hours
+        const [sh, sm] = startStr.split(":").map(Number);
+        const [eh, em] = endStr.split(":").map(Number);
+        const startMins = sh * 60 + sm;
+        const endMins = Math.max(startMins + 120, eh * 60 + em);
+
+        collegeDays.forEach((dayKey, dIdx) => {
+          // 2 lectures per college day rotating through subjects
+          for (let slotIdx = 0; slotIdx < 2; slotIdx++) {
+            const subj = newSubjects[(dIdx + slotIdx) % newSubjects.length];
+            const slotStart = startMins + slotIdx * 75;
+            if (slotStart + 55 > endMins) continue;
+            const slotEnd = slotStart + 55;
+            newSchedule.push({
+              dayKey,
+              category: "lecture",
+              time: `${formatMinutes24(slotStart)}–${formatMinutes24(slotEnd)}`,
+              title: `${subj.name} Lecture`,
+              subjectId: subj.id,
+              meta: subj.code
+            });
+          }
+
+          // Daily self-study block in preferred window
+          const focusSubj = newSubjects[dIdx % newSubjects.length];
+          newSchedule.push({
+            dayKey,
+            category: "study",
+            time: studySlot,
+            title: `Self-Study: ${focusSubj.name}`,
+            subjectId: focusSubj.id,
+            meta: `${focusMode} • Daily Slot`
+          });
+        });
+
+        if (examTitle && examDate) {
+          newDeadlines.push({
+            id: slugifyId("dl", examTitle),
+            title: examTitle,
+            subjectId: newSubjects[0] ? newSubjects[0].id : null,
+            dueDate: examDate,
+            time: "09:30 AM",
+            type: "Exam",
+            weight: focusMode
+          });
+        }
+
+        currentUserData.subjects = newSubjects;
+        currentUserData.topics = newTopics;
+        currentUserData.schedule_items = newSchedule;
+        currentUserData.deadlines = newDeadlines;
+        currentUserData.preferences.program = `${branch} • ${semester}`;
+        currentUserData.preferences.graphFilters = Array.from(activeGraphGroups);
+        currentUserData.preferences.autoPlannedBlocks = [];
+
+        customEntries = {
+          subjects: currentUserData.subjects,
+          topics: currentUserData.topics,
+          deadlines: currentUserData.deadlines,
+          scheduleItems: currentUserData.schedule_items
+        };
+        autoPlannedBlocks = [];
+
+        saveUserData(activeUserId, currentUserData);
+        markUserOnboardingComplete(branch, semester);
+        closeOnboardingWizard();
+        refreshAllViews();
+        showToast("✓ Schedule created and saved locally to your device.");
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Saved Locally Popover, Export/Import Backup & Logout
+  // ---------------------------------------------------------------------------
+  function initPrivacyAndProfileControls() {
+    const savedBtn = document.getElementById("saved-locally-btn");
+    const popover = document.getElementById("privacy-popover");
+    const exportBtn = document.getElementById("export-backup-btn");
+    const importBtn = document.getElementById("import-backup-btn");
+    const importInput = document.getElementById("import-backup-input");
+    const logoutBtn = document.getElementById("logout-btn");
+
+    if (savedBtn && popover) {
+      savedBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const isOpen = !popover.classList.contains("hidden");
+        popover.classList.toggle("hidden", isOpen);
+        savedBtn.setAttribute("aria-expanded", String(!isOpen));
+      });
+
+      document.addEventListener("click", (e) => {
+        if (!popover.classList.contains("hidden") && !popover.contains(e.target) && e.target !== savedBtn) {
+          popover.classList.add("hidden");
+          savedBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+    }
+
+    if (exportBtn) {
+      exportBtn.addEventListener("click", () => {
+        if (!activeUser) return;
+        const payload = {
+          exportedAt: new Date().toISOString(),
+          user: activeUser,
+          data: currentUserData
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `studyos-backup-${activeUser.id}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        if (popover) popover.classList.add("hidden");
+        showToast("✓ Backup exported (.json).");
+      });
+    }
+
+    if (importBtn && importInput) {
+      importBtn.addEventListener("click", () => importInput.click());
+      importInput.addEventListener("change", async () => {
+        const file = importInput.files && importInput.files[0];
+        if (!file || !activeUserId) return;
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          const importedData = parsed.data || parsed;
+          if (!importedData || typeof importedData !== "object") {
+            throw new Error("Invalid backup file");
+          }
+
+          const base = createBlankUserData(activeUser);
+          currentUserData = {
+            deadlines: Array.isArray(importedData.deadlines) ? importedData.deadlines : [],
+            schedule_items: Array.isArray(importedData.schedule_items) ? importedData.schedule_items : [],
+            subjects: Array.isArray(importedData.subjects) ? importedData.subjects : [],
+            topics: Array.isArray(importedData.topics) ? importedData.topics : [],
+            syncedIds: Array.isArray(importedData.syncedIds) ? importedData.syncedIds : [],
+            preferences: { ...base.preferences, ...(importedData.preferences || {}) }
+          };
+          saveUserData(activeUserId, currentUserData);
+          loadActiveProfileIntoMemory(activeUser);
+          refreshAllViews();
+          if (popover) popover.classList.add("hidden");
+          showToast("✓ Backup restored to your local profile.");
+        } catch {
+          showToast("⚠️ Could not import backup JSON file.");
+        } finally {
+          importInput.value = "";
+        }
+      });
+    }
+
+    if (logoutBtn) {
+      logoutBtn.addEventListener("click", () => {
+        removeRawStorage(ACTIVE_USER_KEY);
+        activeUserId = "";
+        activeUser = null;
+        showLoginScreen();
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Incremental Backend Sync (Appends only unseen IDs into active user's localStorage)
+  // ---------------------------------------------------------------------------
   async function syncFromBackend(force = false) {
-    if (document.hidden && !force) return;
+    if (!activeUserId || (document.hidden && !force)) return;
     try {
       const res = await fetch("/api/state");
       if (!res.ok) return;
       const data = await res.json();
 
-      const nextState = {
-        subjects: Array.isArray(data.subjects) ? data.subjects : [],
-        topics: Array.isArray(data.topics) ? data.topics : [],
-        deadlines: Array.isArray(data.deadlines) ? data.deadlines : [],
-        scheduleItems: Array.isArray(data.scheduleItems) ? data.scheduleItems : []
-      };
+      const seen = new Set(currentUserData.syncedIds || []);
+      let changed = false;
 
-      const nextSnapshot = JSON.stringify(nextState);
-      if (nextSnapshot === lastServerStateSnapshot) {
-        return;
-      }
-
-      lastServerStateSnapshot = nextSnapshot;
-      serverState = nextState;
-
-      // Ensure any newly synced subjects from Neon are enabled in graph filters
-      for (const s of serverState.subjects) {
-        if (s.id && !activeGraphGroups.has(s.id)) {
-          activeGraphGroups.add(s.id);
+      for (const s of Array.isArray(data.subjects) ? data.subjects : []) {
+        if (s.id && !seen.has(`subj:${s.id}`)) {
+          seen.add(`subj:${s.id}`);
+          if (!currentUserData.subjects.some((x) => x.id === s.id)) {
+            currentUserData.subjects.push(s);
+            activeGraphGroups.add(s.id);
+            changed = true;
+          }
         }
       }
 
-      // Sync completion state from backend deadlines
-      for (const dl of serverState.deadlines) {
-        if (dl.completed && dl.id) {
-          completedDeadlineIds.add(dl.id);
+      for (const t of Array.isArray(data.topics) ? data.topics : []) {
+        const key = `topic:${t.id}:${t.score}`;
+        if (t.id && !seen.has(key)) {
+          seen.add(key);
+          const idx = currentUserData.topics.findIndex((x) => x.id === t.id);
+          if (idx >= 0) {
+            currentUserData.topics[idx] = t;
+          } else {
+            currentUserData.topics.push(t);
+          }
+          changed = true;
         }
       }
 
-      refreshAllViews();
+      for (const dl of Array.isArray(data.deadlines) ? data.deadlines : []) {
+        if (dl.id && !seen.has(`dl:${dl.id}`)) {
+          seen.add(`dl:${dl.id}`);
+          if (!currentUserData.deadlines.some((x) => x.id === dl.id)) {
+            currentUserData.deadlines.push(dl);
+            if (dl.completed) completedDeadlineIds.add(dl.id);
+            changed = true;
+          }
+        }
+      }
+
+      for (const item of Array.isArray(data.scheduleItems) ? data.scheduleItems : []) {
+        if (item.id && !seen.has(`sched:${item.id}`)) {
+          seen.add(`sched:${item.id}`);
+          currentUserData.schedule_items.push(item);
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        currentUserData.syncedIds = Array.from(seen);
+        currentUserData.preferences.graphFilters = Array.from(activeGraphGroups);
+        saveUserData(activeUserId, currentUserData);
+        refreshAllViews();
+      }
     } catch {
       // Offline fallback
     }
@@ -2631,40 +3313,31 @@
     const resetBtn = document.getElementById("reset-all-btn");
     if (!resetBtn) return;
 
-    resetBtn.addEventListener("click", async () => {
+    resetBtn.addEventListener("click", () => {
+      if (!activeUserId || !activeUser) return;
       const confirmed = window.confirm(
-        "Reset everything? This will delete all subjects, topics, deadlines, and timetable items from StudyOS."
+        `Reset all local data for ${activeUser.name}? Other saved profiles on this device will not be affected.`
       );
       if (!confirmed) return;
 
-      resetBtn.disabled = true;
-      try {
-        await fetch("/api/reset", { method: "POST" });
-      } catch {
-        // Proceed clearing local state even if offline
+      const preservedSyncedIds = Array.isArray(currentUserData.syncedIds)
+        ? currentUserData.syncedIds
+        : [];
+      const blank = createBlankUserData(activeUser);
+      blank.syncedIds = preservedSyncedIds;
+      saveUserData(activeUserId, blank);
+
+      const users = readUsers();
+      const idx = users.findIndex((u) => u.id === activeUserId);
+      if (idx >= 0) {
+        users[idx].onboardingComplete = false;
+        activeUser = users[idx];
+        writeUsers(users);
       }
 
-      try {
-        localStorage.clear();
-      } catch {
-        // Ignore storage errors
-      }
-
-      serverState = { subjects: [], topics: [], deadlines: [], scheduleItems: [] };
-      lastServerStateSnapshot = JSON.stringify(serverState);
-      customEntries = { subjects: [], topics: [], deadlines: [], scheduleItems: [] };
-      completedDeadlineIds.clear();
-      autoPlannedBlocks = [];
-      cramModeEnabled = false;
-      activeGraphGroups.clear();
-      activeGraphGroups.add("extracurricular");
-      selectedNodeId = null;
-
-      const nameDisplay = document.getElementById("student-name-display");
-      if (nameDisplay) nameDisplay.textContent = BASE_DATA.student.defaultName;
-
+      loadActiveProfileIntoMemory(activeUser);
       refreshAllViews();
-      resetBtn.disabled = false;
+      openOnboardingWizard();
     });
   }
 
@@ -2680,11 +3353,21 @@
     initGapFinder();
     initCompare();
     initAddModal();
+    initLoginScreen();
+    initOnboardingWizard();
+    initPrivacyAndProfileControls();
     initResetButton();
-    syncFromBackend(true);
+
+    if (activeUser) {
+      showDashboardForUser(activeUser);
+      syncFromBackend(true);
+    } else {
+      showLoginScreen();
+    }
+
     setInterval(() => syncFromBackend(false), 4000);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) {
+      if (!document.hidden && activeUserId) {
         syncFromBackend(true);
       }
     });

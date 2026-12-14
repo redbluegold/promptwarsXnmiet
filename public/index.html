@@ -21,8 +21,77 @@
 </head>
 <body>
   <a href="#weekly-overview" class="skip-link">Skip to main content</a>
-  <!-- Slim Glassmorphic Sticky Navbar (fades in after scrolling past hero) -->
-  <header id="sticky-nav" class="sticky-nav" aria-label="Primary navigation">
+
+  <!-- 0. Local-First Login & Profile Switcher Screen -->
+  <section id="login-screen" class="login-screen hidden" aria-label="StudyOS Login">
+    <div class="login-container">
+      <div class="login-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>StudyOS</span>
+      </div>
+
+      <div class="login-card">
+        <div class="login-header">
+          <h1 class="login-title">Sign in to your workspace</h1>
+          <p class="login-subtitle">Create a new local profile or continue with an existing one on this device.</p>
+        </div>
+
+        <form id="login-form" class="login-form" novalidate>
+          <div class="form-field">
+            <label for="login-name" class="form-label">Full Name</label>
+            <input
+              type="text"
+              id="login-name"
+              class="frost-input"
+              placeholder="e.g. Kanak Sharma"
+              maxlength="40"
+              required
+            />
+          </div>
+
+          <div class="form-field">
+            <label for="login-email" class="form-label">Email or Student ID</label>
+            <input
+              type="text"
+              id="login-email"
+              class="frost-input"
+              placeholder="e.g. kanak@niet.edu or 26AI041"
+              maxlength="64"
+              required
+            />
+          </div>
+
+          <div id="login-error" class="modal-error hidden" role="alert"></div>
+
+          <button type="submit" id="login-submit-btn" class="login-submit-btn">
+            Continue to StudyOS
+          </button>
+        </form>
+
+        <div id="saved-profiles-wrap" class="saved-profiles-wrap hidden">
+          <div class="saved-profiles-label">Saved Local Profiles</div>
+          <div id="saved-profiles-list" class="saved-profiles-list"></div>
+        </div>
+      </div>
+
+      <div class="privacy-callout" role="note" aria-label="Local Storage Privacy Guarantee">
+        <svg class="privacy-lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          <path d="M9 12l2 2 4-4" />
+        </svg>
+        <div class="privacy-callout-body">
+          <div class="privacy-callout-title">100% Local Storage — Your Data Stays on This Device</div>
+          <p class="privacy-callout-text">
+            Your timetable, deadlines, and scores are saved privately in your browser's local storage per profile.
+            Nothing is stored in a shared cloud account, and clearing browser data will erase local profiles.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slim Glassmorphic Sticky Navbar -->
+  <header id="sticky-nav" class="sticky-nav hidden" aria-label="Primary navigation">
     <div class="nav-inner">
       <a href="#hero" class="nav-brand">
         <span class="brand-dot" aria-hidden="true"></span>
@@ -36,7 +105,49 @@
         <a href="#compare" class="nav-link" data-section="compare">Compare</a>
       </nav>
       <div class="nav-actions">
-        <button type="button" id="reset-all-btn" class="reset-trigger-btn" title="Clear all data and reset dashboard">
+        <div class="privacy-badge-wrap">
+          <button
+            type="button"
+            id="saved-locally-btn"
+            class="saved-locally-btn"
+            aria-expanded="false"
+            aria-controls="privacy-popover"
+            title="Local storage status & backup"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+            <span>Saved Locally</span>
+          </button>
+
+          <div id="privacy-popover" class="privacy-popover hidden" role="dialog" aria-label="Local Storage Backup">
+            <div class="popover-title">Local-Only Profile Storage</div>
+            <p id="popover-desc" class="popover-desc">
+              Your schedule, scores, and deadlines stay inside this browser's localStorage.
+            </p>
+            <div class="popover-actions">
+              <button type="button" id="export-backup-btn" class="planner-btn planner-btn-primary">
+                Export Backup (.json)
+              </button>
+              <button type="button" id="import-backup-btn" class="planner-btn">
+                Import Backup
+              </button>
+              <input type="file" id="import-backup-input" accept=".json,application/json" class="hidden" aria-label="Import backup JSON file" />
+            </div>
+          </div>
+        </div>
+
+        <div id="active-user-pill" class="active-user-pill" title="Active local profile">
+          <span id="active-user-avatar" class="user-avatar" aria-hidden="true">K</span>
+          <span id="active-user-name" class="user-pill-name">Kanak</span>
+        </div>
+
+        <button type="button" id="logout-btn" class="reset-trigger-btn" title="Log out or switch local profile">
+          Switch User
+        </button>
+
+        <button type="button" id="reset-all-btn" class="reset-trigger-btn" title="Clear current profile data and restart setup">
           Reset Everything
         </button>
         <button type="button" id="nav-add-btn" class="add-trigger-btn nav-add-btn" aria-haspopup="dialog">+ Add</button>
@@ -44,7 +155,7 @@
     </div>
   </header>
 
-  <main aria-label="StudyOS Academic Command Center">
+  <main id="app-main" class="hidden" aria-label="StudyOS Academic Command Center">
     <!-- 1. Full-Screen Welcome Hero -->
     <section id="hero" class="hero-section">
       <div class="hero-content">
@@ -509,6 +620,131 @@
       </form>
     </div>
   </div>
+
+  <!-- First-Login Timetable & Schedule Onboarding Wizard -->
+  <div id="onboarding-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="onb-title">
+    <div id="onboarding-modal" class="add-modal onboarding-modal">
+      <div class="modal-header">
+        <div>
+          <span id="onb-step-badge" class="onb-step-badge">Step 1 of 3</span>
+          <h3 id="onb-title" class="modal-title">Set up your StudyOS schedule</h3>
+          <p class="modal-subtitle">Build a personalized starter timetable saved locally to your profile.</p>
+        </div>
+        <button type="button" id="onboarding-skip-btn" class="onb-skip-link">Skip &amp; Start Blank</button>
+      </div>
+
+      <div id="onb-error" class="modal-error hidden" role="alert"></div>
+
+      <!-- Step 1: Subjects & Semester -->
+      <div class="onb-step" data-step="1">
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="onb-branch" class="form-label">Branch / Course</label>
+            <input type="text" id="onb-branch" class="frost-input" value="B.Tech CSE" placeholder="e.g. B.Tech AI & DS" maxlength="48" />
+          </div>
+          <div class="form-field">
+            <label for="onb-semester" class="form-label">Current Semester</label>
+            <input type="text" id="onb-semester" class="frost-input" value="Semester 1" placeholder="e.g. Semester 1" maxlength="24" />
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="onb-subjects" class="form-label">Subjects (comma-separated)</label>
+          <input
+            type="text"
+            id="onb-subjects"
+            class="frost-input"
+            placeholder="e.g. Engineering Maths, Electrical, C Programming"
+          />
+          <div class="starter-chips" id="onb-starter-chips" aria-label="Starter subject chips">
+            <button type="button" class="starter-chip" data-subj="Engineering Maths">+ Engineering Maths</button>
+            <button type="button" class="starter-chip" data-subj="Electrical">+ Electrical</button>
+            <button type="button" class="starter-chip" data-subj="C Programming">+ C Programming</button>
+            <button type="button" class="starter-chip" data-subj="Chemistry">+ Chemistry</button>
+            <button type="button" class="starter-chip" data-subj="Physics">+ Physics</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 2: College Routine & Study Window -->
+      <div class="onb-step hidden" data-step="2">
+        <div class="form-field">
+          <span class="form-label">College Days</span>
+          <div class="day-pills" id="onb-college-days">
+            <label class="day-pill"><input type="checkbox" value="mon" checked /><span>Mon</span></label>
+            <label class="day-pill"><input type="checkbox" value="tue" checked /><span>Tue</span></label>
+            <label class="day-pill"><input type="checkbox" value="wed" checked /><span>Wed</span></label>
+            <label class="day-pill"><input type="checkbox" value="thu" checked /><span>Thu</span></label>
+            <label class="day-pill"><input type="checkbox" value="fri" checked /><span>Fri</span></label>
+            <label class="day-pill"><input type="checkbox" value="sat" /><span>Sat</span></label>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="onb-college-start" class="form-label">College Start Time</label>
+            <input type="time" id="onb-college-start" class="frost-input" value="09:00" />
+          </div>
+          <div class="form-field">
+            <label for="onb-college-end" class="form-label">College End Time</label>
+            <input type="time" id="onb-college-end" class="frost-input" value="16:00" />
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="onb-study-slot" class="form-label">Preferred Daily Self-Study Slot</label>
+          <select id="onb-study-slot" class="frost-select">
+            <option value="18:00–20:00">18:00 – 20:00 (Evening Focus)</option>
+            <option value="21:00–23:00">21:00 – 23:00 (Night Deep Work)</option>
+            <option value="06:30–08:00">06:30 – 08:00 (Early Morning)</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Step 3: Current Focus & Optional Exam Date -->
+      <div class="onb-step hidden" data-step="3">
+        <div class="form-field">
+          <span class="form-label">Current Academic Focus</span>
+          <div class="focus-mode-grid" id="onb-focus-modes">
+            <label class="focus-option">
+              <input type="radio" name="onb-focus" value="Regular Classes" checked />
+              <span>Regular Classes</span>
+            </label>
+            <label class="focus-option">
+              <input type="radio" name="onb-focus" value="Unit Test Prep" />
+              <span>Unit Test Prep</span>
+            </label>
+            <label class="focus-option">
+              <input type="radio" name="onb-focus" value="End-Sem Exams" />
+              <span>End-Sem Exams</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="onb-exam-title" class="form-label">Next Exam Title (Optional)</label>
+            <input type="text" id="onb-exam-title" class="frost-input" placeholder="e.g. Maths Unit Test 1" maxlength="60" />
+          </div>
+          <div class="form-field">
+            <label for="onb-exam-date" class="form-label">Exam Date (Optional)</label>
+            <input type="date" id="onb-exam-date" class="frost-input" />
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer onb-footer">
+        <button type="button" id="onb-back-btn" class="ghost-btn hidden">Back</button>
+        <div class="onb-footer-right">
+          <button type="button" id="onb-next-btn" class="planner-btn planner-btn-primary">Next Step</button>
+          <button type="button" id="onb-generate-btn" class="planner-btn planner-btn-primary hidden">Generate My Schedule</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="studyos-toast" class="studyos-toast hidden" role="status" aria-live="polite"></div>
 
   <script src="data.js"></script>
   <script src="app.js"></script>
