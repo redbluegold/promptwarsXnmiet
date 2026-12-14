@@ -146,16 +146,16 @@ body {
 
 .sticky-nav {
   position: fixed;
-  top: 16px;
+  top: 12px;
   left: 50%;
   transform: translate(-50%, -14px);
-  width: min(1232px, calc(100% - 32px));
+  width: min(1280px, calc(100% - 24px));
   z-index: 1000;
-  background: rgba(9, 9, 11, 0.82);
+  background: rgba(9, 9, 11, 0.86);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-pill);
+  border-radius: 18px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 220ms ease, transform 220ms ease;
@@ -197,22 +197,17 @@ body {
 
 .nav-links {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.nav-links::-webkit-scrollbar {
-  display: none;
+  gap: 2px;
 }
 
 .nav-link {
   text-decoration: none;
   color: var(--text-body);
-  font-size: 0.8125rem;
+  font-size: 0.78rem;
   font-weight: 500;
-  padding: 5px 12px;
+  padding: 5px 9px;
   border-radius: var(--radius-pill);
   white-space: nowrap;
   transition: color var(--transition), background-color var(--transition);
@@ -392,8 +387,19 @@ body {
    Command-Center Sections Layout
    ========================================================================== */
 
+#app-main {
+  padding-top: 96px;
+}
+
+@media (max-width: 1120px) {
+  #app-main {
+    padding-top: 116px;
+  }
+}
+
 .command-section {
-  padding: 120px 0;
+  padding: 104px 0;
+  scroll-margin-top: 112px;
   border-bottom: 1px solid var(--border-hairline);
 }
 

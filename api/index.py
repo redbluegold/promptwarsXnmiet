@@ -289,14 +289,14 @@ def call_gemini_json(
             }
         )
 
-    body = {"contents": [{"parts": parts}]}
     headers = {"Content-Type": "application/json"}
     params = {"key": api_key}
+    request_timeout = httpx.Timeout(35.0, connect=10.0)
 
     models = [
-        "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
+        "gemini-2.5-flash",
         "gemini-2.0-flash-lite",
     ]
 
@@ -304,17 +304,26 @@ def call_gemini_json(
     last_error = "All Gemini models failed"
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        body: dict[str, Any] = {"contents": [{"parts": parts}]}
+        if model.startswith("gemini-2.5"):
+            body["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
         try:
-            resp = http_client.post(url, params=params, headers=headers, json=body, timeout=15.0)
-        except httpx.TimeoutException as exc:
+            resp = http_client.post(
+                url,
+                params=params,
+                headers=headers,
+                json=body,
+                timeout=request_timeout,
+            )
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
             all_404 = False
-            last_error = f"Timeout on {model}: {exc}"
+            last_error = f"Timeout/network error on {model}: {exc}"
             continue
         if resp.status_code == 404:
             last_error = f"HTTP 404: {resp.text[:140]}"
             continue
         all_404 = False
-        if resp.status_code in (429, 500, 503):
+        if resp.status_code in (429, 500, 502, 503, 504):
             last_error = f"HTTP {resp.status_code}: {resp.text[:140]}"
             continue
         if resp.status_code >= 400:
@@ -345,7 +354,16 @@ def call_gemini_json(
             )
             if picked:
                 fallback_url = f"https://generativelanguage.googleapis.com/v1beta/{picked}:generateContent"
-                resp = http_client.post(fallback_url, params=params, headers=headers, json=body, timeout=15.0)
+                fallback_body: dict[str, Any] = {"contents": [{"parts": parts}]}
+                if "gemini-2.5" in picked.lower():
+                    fallback_body["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
+                resp = http_client.post(
+                    fallback_url,
+                    params=params,
+                    headers=headers,
+                    json=fallback_body,
+                    timeout=request_timeout,
+                )
                 if resp.status_code >= 400:
                     raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:140]}")
                 data = resp.json()
@@ -1163,12 +1181,11 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
 
     today_ist = datetime.now(IST).date()
     prompt = (
-        f"Today's date is {today_ist.isoformat()} ({today_ist.strftime('%A')}). "
-        "Extract every class, lecture, lab, tutorial session, and exam/deadline from this timetable. "
-        "Return ONLY a valid JSON object with exact keys: "
-        '"schedule_items": [{"title": "...", "day": "Monday", "start_time": "09:00", "end_time": "10:00"}], '
-        '"exams": [{"title": "...", "subject": "...", "due_date": "YYYY-MM-DD"}]. '
-        "If none are found for a key, return an empty list []."
+        f"Today: {today_ist.isoformat()} ({today_ist.strftime('%A')}). "
+        "Extract classes and exams concisely. "
+        'JSON format: {"schedule_items": [{"title": "short course name", "day": "Monday", "start_time": "09:00", "end_time": "10:00"}], '
+        '"exams": [{"title": "short title", "subject": "course", "due_date": "YYYY-MM-DD"}]}. '
+        "Use [] if empty."
     )
 
     try:
