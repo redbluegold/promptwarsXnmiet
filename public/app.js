@@ -81,6 +81,8 @@
       subjects: [],
       topics: [],
       syncedIds: [],
+      telegramLinkCode: "",
+      telegramConnected: false,
       preferences: {
         name: user ? user.name : BASE_DATA.student.defaultName,
         program: user && user.branch && user.semester
@@ -116,6 +118,8 @@
         subjects: Array.isArray(parsed.subjects) ? parsed.subjects : [],
         topics: Array.isArray(parsed.topics) ? parsed.topics : [],
         syncedIds: Array.isArray(parsed.syncedIds) ? parsed.syncedIds : [],
+        telegramLinkCode: typeof parsed.telegramLinkCode === "string" ? parsed.telegramLinkCode : "",
+        telegramConnected: parsed.telegramConnected === true,
         preferences: { ...base.preferences, ...(parsed.preferences || {}) }
       };
     } catch {
@@ -2796,6 +2800,7 @@
     document.querySelectorAll("#weekly-legend .legend-chip").forEach((chip) => {
       chip.classList.toggle("active", activeCategories.has(chip.dataset.cat));
     });
+    updateTelegramHeaderButton();
   }
 
   function showLoginScreen() {
@@ -3190,6 +3195,9 @@
       subjects: Array.isArray(importedData.subjects) ? importedData.subjects : [],
       topics: Array.isArray(importedData.topics) ? importedData.topics : [],
       syncedIds: Array.isArray(importedData.syncedIds) ? importedData.syncedIds : [],
+      telegramLinkCode:
+        typeof importedData.telegramLinkCode === "string" ? importedData.telegramLinkCode : "",
+      telegramConnected: importedData.telegramConnected === true,
       preferences: { ...base.preferences, ...(importedData.preferences || {}) }
     };
 
@@ -3553,14 +3561,193 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Incremental Backend Sync (Appends only unseen IDs into active user's localStorage)
+  // Per-User Telegram Pairing Modal & Header Status
+  // ---------------------------------------------------------------------------
+  function generateTelegramLinkCode() {
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let suffix = "";
+    for (let i = 0; i < 4; i++) {
+      suffix += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return `STUDY-${suffix}`;
+  }
+
+  function updateTelegramHeaderButton() {
+    const btn = document.getElementById("connect-telegram-btn");
+    const label = document.getElementById("connect-telegram-label");
+    if (!btn || !label) return;
+    const isConnected = Boolean(currentUserData.telegramLinkCode && currentUserData.telegramConnected);
+    btn.classList.toggle("is-connected", isConnected);
+    label.textContent = isConnected ? "Telegram Connected" : "Connect Telegram";
+  }
+
+  function initTelegramModal() {
+    const triggerBtn = document.getElementById("connect-telegram-btn");
+    const backdrop = document.getElementById("telegram-modal-backdrop");
+    const closeBtn = document.getElementById("tg-modal-close");
+    const statusBadge = document.getElementById("tg-modal-status-badge");
+    const connectPanel = document.getElementById("tg-connect-panel");
+    const connectedPanel = document.getElementById("tg-connected-panel");
+    const deepLinkBtn = document.getElementById("tg-deep-link-btn");
+    const cmdEl = document.getElementById("tg-connect-cmd");
+    const copyBtn = document.getElementById("tg-copy-cmd-btn");
+    const connectedCodeEl = document.getElementById("tg-connected-code");
+    const disconnectBtn = document.getElementById("tg-disconnect-btn");
+    const doneBtn = document.getElementById("tg-connected-done-btn");
+
+    if (!triggerBtn || !backdrop) return;
+
+    let pollTimer = null;
+    let cachedBotUsername = "";
+
+    function stopPolling() {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function closeTelegramModal() {
+      stopPolling();
+      backdrop.classList.add("hidden");
+    }
+
+    async function loadDeepLink(code) {
+      if (!deepLinkBtn) return;
+      if (!cachedBotUsername) {
+        try {
+          const res = await fetch("/api/telegram-info");
+          if (res.ok) {
+            const info = await res.json();
+            cachedBotUsername = (info.username || "").trim();
+          }
+        } catch {
+          // Ignore network errors
+        }
+      }
+      if (cachedBotUsername) {
+        deepLinkBtn.href = `https://t.me/${encodeURIComponent(cachedBotUsername)}?start=${encodeURIComponent(code)}`;
+        deepLinkBtn.classList.remove("is-disabled");
+      } else {
+        deepLinkBtn.href = "#";
+        deepLinkBtn.classList.add("is-disabled");
+      }
+    }
+
+    function startPairingPoll(code) {
+      stopPolling();
+      pollTimer = setInterval(async () => {
+        if (backdrop.classList.contains("hidden") || !activeUserId) {
+          stopPolling();
+          return;
+        }
+        try {
+          const res = await fetch(`/api/state?code=${encodeURIComponent(code)}`);
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data.linked === true) {
+            currentUserData.telegramConnected = true;
+            saveUserData(activeUserId, currentUserData);
+            updateTelegramHeaderButton();
+            closeTelegramModal();
+            showToast("✓ Telegram Connected");
+            syncFromBackend(true);
+          }
+        } catch {
+          // Ignore transient polling failures
+        }
+      }, 3000);
+    }
+
+    function openTelegramModal() {
+      if (!activeUserId) return;
+      if (!currentUserData.telegramLinkCode) {
+        currentUserData.telegramLinkCode = generateTelegramLinkCode();
+        saveUserData(activeUserId, currentUserData);
+      }
+      const code = currentUserData.telegramLinkCode;
+      const isConnected = currentUserData.telegramConnected === true;
+
+      if (statusBadge) {
+        statusBadge.textContent = isConnected ? "Connected" : "Telegram Pairing";
+      }
+      if (connectPanel) connectPanel.classList.toggle("hidden", isConnected);
+      if (connectedPanel) connectedPanel.classList.toggle("hidden", !isConnected);
+
+      if (isConnected) {
+        if (connectedCodeEl) connectedCodeEl.textContent = code;
+      } else {
+        if (cmdEl) cmdEl.textContent = `/connect ${code}`;
+        loadDeepLink(code);
+        startPairingPoll(code);
+      }
+
+      backdrop.classList.remove("hidden");
+    }
+
+    triggerBtn.addEventListener("click", openTelegramModal);
+    if (closeBtn) closeBtn.addEventListener("click", closeTelegramModal);
+    if (doneBtn) doneBtn.addEventListener("click", closeTelegramModal);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) closeTelegramModal();
+    });
+
+    if (copyBtn && cmdEl) {
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(cmdEl.textContent || "");
+          copyBtn.textContent = "Copied!";
+          setTimeout(() => {
+            copyBtn.textContent = "Copy";
+          }, 1500);
+        } catch {
+          showToast("⚠️ Could not copy command.");
+        }
+      });
+    }
+
+    if (disconnectBtn) {
+      disconnectBtn.addEventListener("click", async () => {
+        if (!activeUserId) return;
+        const code = currentUserData.telegramLinkCode;
+        if (code) {
+          try {
+            await fetch("/api/reset", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ code })
+            });
+          } catch {
+            // Best-effort backend unlink
+          }
+        }
+        currentUserData.telegramConnected = false;
+        saveUserData(activeUserId, currentUserData);
+        updateTelegramHeaderButton();
+        closeTelegramModal();
+        showToast("Telegram disconnected.");
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Incremental Backend Sync (Only when active profile has linked Telegram)
   // ---------------------------------------------------------------------------
   async function syncFromBackend(force = false) {
-    if (!activeUserId || (document.hidden && !force)) return;
+    if (
+      !activeUserId ||
+      !currentUserData.telegramLinkCode ||
+      currentUserData.telegramConnected !== true ||
+      (document.hidden && !force)
+    ) {
+      return;
+    }
     try {
-      const res = await fetch("/api/state");
+      const code = currentUserData.telegramLinkCode;
+      const res = await fetch(`/api/state?code=${encodeURIComponent(code)}`);
       if (!res.ok) return;
       const data = await res.json();
+      if (data.linked === false) return;
 
       const seen = new Set(currentUserData.syncedIds || []);
       let changed = false;
@@ -3631,6 +3818,15 @@
       );
       if (!confirmed) return;
 
+      const oldCode = currentUserData.telegramLinkCode;
+      if (oldCode) {
+        fetch("/api/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: oldCode })
+        }).catch(() => {});
+      }
+
       const preservedSyncedIds = Array.isArray(currentUserData.syncedIds)
         ? currentUserData.syncedIds
         : [];
@@ -3667,6 +3863,7 @@
     initLoginScreen();
     initOnboardingWizard();
     initPrivacyAndProfileControls();
+    initTelegramModal();
     initBlockModal();
     initResetButton();
 

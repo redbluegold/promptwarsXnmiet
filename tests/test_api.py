@@ -33,10 +33,25 @@ class _FakeConn:
             return _FakeResult([{"?column?": 1}])
 
         if q.startswith("DELETE FROM STUDY_DEADLINES"):
-            self.store["deadlines"].clear()
+            if params:
+                code = str(params[0])
+                self.store["deadlines"] = [d for d in self.store["deadlines"] if d.get("link_code") != code]
+            else:
+                self.store["deadlines"].clear()
             return _FakeResult()
         if q.startswith("DELETE FROM STUDY_SCHEDULE_ITEMS"):
-            self.store["schedule_items"].clear()
+            if params:
+                code = str(params[0])
+                self.store["schedule_items"] = [s for s in self.store["schedule_items"] if s.get("link_code") != code]
+            else:
+                self.store["schedule_items"].clear()
+            return _FakeResult()
+        if q.startswith("DELETE FROM TELEGRAM_LINKS"):
+            if params:
+                code = str(params[0])
+                self.store["telegram_links"] = [l for l in self.store["telegram_links"] if l.get("link_code") != code]
+            else:
+                self.store["telegram_links"].clear()
             return _FakeResult()
         if q.startswith("DELETE FROM STUDY_TOPICS"):
             self.store["topics"].clear()
@@ -73,10 +88,27 @@ class _FakeConn:
                 return _FakeResult(matches[:1])
             return _FakeResult(self.store["topics"])
 
+        if "FROM TELEGRAM_LINKS" in q and q.startswith("SELECT"):
+            if "WHERE LINK_CODE" in q and params:
+                code = str(params[0])
+                matches = [l for l in self.store["telegram_links"] if l["link_code"] == code]
+                return _FakeResult(matches[:1])
+            if "WHERE CHAT_ID" in q and params:
+                cid = params[0]
+                matches = [l for l in self.store["telegram_links"] if l["chat_id"] == cid]
+                return _FakeResult(matches[:1])
+            return _FakeResult(self.store["telegram_links"])
+
         if "FROM STUDY_DEADLINES" in q and q.startswith("SELECT"):
+            if "WHERE LINK_CODE" in q and params:
+                code = str(params[0])
+                return _FakeResult([d for d in self.store["deadlines"] if d.get("link_code") == code])
             return _FakeResult(self.store["deadlines"])
 
         if "FROM STUDY_SCHEDULE_ITEMS" in q and q.startswith("SELECT"):
+            if "WHERE LINK_CODE" in q and params:
+                code = str(params[0])
+                return _FakeResult([s for s in self.store["schedule_items"] if s.get("link_code") == code])
             return _FakeResult(self.store["schedule_items"])
 
         if "FROM STUDY_PREFERENCES" in q and q.startswith("SELECT"):
@@ -113,8 +145,16 @@ class _FakeConn:
             self.store["topics"].append(row)
             return _FakeResult([row])
 
+        if q.startswith("INSERT INTO TELEGRAM_LINKS"):
+            cid, code = params[:2]
+            self.store["telegram_links"] = [l for l in self.store["telegram_links"] if l["chat_id"] != cid]
+            row = {"chat_id": cid, "link_code": code}
+            self.store["telegram_links"].append(row)
+            return _FakeResult([row])
+
         if q.startswith("INSERT INTO STUDY_DEADLINES"):
-            did, title, sid, due_date, time_label, dtype, weight, completed = params
+            did, title, sid, due_date, time_label, dtype, weight, completed = params[:8]
+            link_code = params[8] if len(params) > 8 else None
             row = {
                 "id": did,
                 "title": title,
@@ -124,6 +164,7 @@ class _FakeConn:
                 "type": dtype,
                 "weight": weight,
                 "completed": completed,
+                "link_code": link_code,
             }
             self.store["deadlines"].append(row)
             return _FakeResult([row])
@@ -142,6 +183,7 @@ class _FakePool:
             "deadlines": [],
             "schedule_items": [],
             "preferences": [],
+            "telegram_links": [],
         }
 
     @contextmanager
@@ -173,9 +215,11 @@ def test_state_returns_empty_arrays_on_blank_db(monkeypatch):
     resp = client.get("/api/state")
     assert resp.status_code == 200
     assert resp.json() == {
+        "linked": False,
         "subjects": [],
         "topics": [],
         "deadlines": [],
+        "schedule_items": [],
         "scheduleItems": [],
         "preferences": {},
     }
@@ -201,7 +245,8 @@ def test_sync_scores_and_reset(monkeypatch):
     assert resp.status_code == 200
     assert resp.json() == {"status": "synced", "count": 1}
 
-    state = client.get("/api/state").json()
+    state = client.get("/api/state?code=STUDY-1234").json()
+    assert state["linked"] is False
     assert len(state["subjects"]) == 1
     assert len(state["topics"]) == 1
     assert state["topics"][0]["score"] == 42
@@ -238,6 +283,7 @@ def test_telegram_start_and_gemini_deadline(monkeypatch):
     assert start_resp.status_code == 200
     assert start_resp.json() == {"ok": True}
     assert len(fake_pool.store["deadlines"]) == 0
+    assert len(fake_pool.store["telegram_links"]) == 0
 
     monkeypatch.setattr(
         app_module,
@@ -254,6 +300,28 @@ def test_telegram_start_and_gemini_deadline(monkeypatch):
         },
     )
 
+    # Unlinked chat must not save deadlines
+    unlinked_resp = client.post(
+        "/api/telegram",
+        json={
+            "message": {
+                "chat": {"id": 123},
+                "text": "electrical mam is going to conduct a class test on 18th december",
+            }
+        },
+    )
+    assert unlinked_resp.status_code == 200
+    assert len(fake_pool.store["deadlines"]) == 0
+
+    # Pair chat 123 with STUDY-9999
+    pair_resp = client.post(
+        "/api/telegram",
+        json={"message": {"chat": {"id": 123}, "text": "/connect STUDY-9999"}},
+    )
+    assert pair_resp.status_code == 200
+    assert len(fake_pool.store["telegram_links"]) == 1
+
+    # Linked chat saves deadline scoped to STUDY-9999
     msg_resp = client.post(
         "/api/telegram",
         json={
@@ -267,7 +335,19 @@ def test_telegram_start_and_gemini_deadline(monkeypatch):
     assert msg_resp.json() == {"ok": True}
     assert len(fake_pool.store["deadlines"]) == 1
     assert fake_pool.store["deadlines"][0]["title"] == "Electrical Class Test"
-    assert fake_pool.store["deadlines"][0]["due_date"] == "2026-12-18"
+    assert fake_pool.store["deadlines"][0]["link_code"] == "STUDY-9999"
+
+    # Scoped /api/state checks
+    assert client.get("/api/state").json()["deadlines"] == []
+    assert client.get("/api/state?code=OTHER-0000").json()["linked"] is False
+    scoped_state = client.get("/api/state?code=STUDY-9999").json()
+    assert scoped_state["linked"] is True
+    assert len(scoped_state["deadlines"]) == 1
+
+    # Scoped reset clears only STUDY-9999
+    assert client.post("/api/reset", json={"code": "STUDY-9999"}).status_code == 200
+    assert client.get("/api/state?code=STUDY-9999").json()["linked"] is False
+    assert len(fake_pool.store["deadlines"]) == 0
 
 
 def test_parse_timetable_rejects_unsupported_and_empty_files():

@@ -2862,3 +2862,146 @@ body {
 .split-scope-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
+
+/* ==========================================================================
+   Connect Telegram Button & Pairing Modal
+   ========================================================================== */
+
+.connect-telegram-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-body);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--radius-pill);
+  padding: 5px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--transition), background-color var(--transition), color var(--transition);
+}
+
+.connect-telegram-btn:hover {
+  border-color: rgba(56, 189, 248, 0.4);
+  color: var(--text-heading);
+}
+
+.connect-telegram-btn .tg-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--dot-amber);
+}
+
+.connect-telegram-btn.is-connected {
+  color: var(--dot-green);
+  background: rgba(52, 211, 153, 0.08);
+  border-color: rgba(52, 211, 153, 0.3);
+}
+
+.connect-telegram-btn.is-connected .tg-status-dot {
+  background-color: var(--dot-green);
+}
+
+.tg-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tg-modal-desc {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--text-body);
+}
+
+.tg-method-card {
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tg-method-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-heading);
+}
+
+.tg-deep-link-btn {
+  text-decoration: none;
+  justify-content: center;
+  text-align: center;
+}
+
+.tg-deep-link-btn.is-disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.tg-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tg-connect-cmd {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+}
+
+.tg-copy-btn {
+  padding: 4px 10px;
+  font-size: 0.74rem;
+}
+
+.tg-polling-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-meta);
+}
+
+.tg-pulse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: tgPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes tgPulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+.tg-connected-card {
+  background: rgba(52, 211, 153, 0.06);
+  border: 1px solid rgba(52, 211, 153, 0.22);
+  border-radius: var(--radius-md);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tg-connected-title {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--dot-green);
+}

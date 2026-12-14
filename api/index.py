@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from psycopg.rows import dict_row
@@ -81,9 +81,20 @@ CREATE TABLE IF NOT EXISTS study_preferences (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS telegram_links (
+    chat_id BIGINT PRIMARY KEY,
+    link_code TEXT NOT NULL,
+    linked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS link_code TEXT;
+ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS link_code TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_study_topics_subject_id ON study_topics(subject_id);
 CREATE INDEX IF NOT EXISTS idx_study_deadlines_due_date ON study_deadlines(due_date);
+CREATE INDEX IF NOT EXISTS idx_study_deadlines_link_code ON study_deadlines(link_code);
 CREATE INDEX IF NOT EXISTS idx_study_schedule_day_key ON study_schedule_items(day_key);
+CREATE INDEX IF NOT EXISTS idx_study_schedule_link_code ON study_schedule_items(link_code);
 """
 
 
@@ -357,40 +368,97 @@ def health_check() -> dict[str, Any]:
     return {"status": "ok", "database": "connected"}
 
 
+_cached_bot_username: str | None = None
+
+
+@app.get("/api/telegram-info")
+def get_telegram_info() -> dict[str, str]:
+    """Return the configured Telegram bot username for 1-click deep linking."""
+    global _cached_bot_username
+    if _cached_bot_username:
+        return {"username": _cached_bot_username}
+
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        return {"username": ""}
+
+    try:
+        resp = http_client.get(f"https://api.telegram.org/bot{token}/getMe", timeout=8.0)
+        if resp.status_code == 200:
+            username = str((resp.json().get("result") or {}).get("username") or "").strip()
+            if username:
+                _cached_bot_username = username
+                return {"username": username}
+    except Exception:
+        pass
+    return {"username": ""}
+
+
 @app.get("/api/state")
-def get_state() -> dict[str, Any]:
-    """Fetch all StudyOS records stored in Neon Postgres."""
+def get_state(code: str = "") -> dict[str, Any]:
+    """Fetch StudyOS records scoped to a user's Telegram link_code."""
+    clean_code = code.strip().upper()
+    if not clean_code:
+        return {
+            "linked": False,
+            "subjects": [],
+            "topics": [],
+            "deadlines": [],
+            "schedule_items": [],
+            "scheduleItems": [],
+            "preferences": {},
+        }
+
     db = get_pool()
     with db.connection() as conn:
+        link_row = conn.execute(
+            "SELECT 1 FROM telegram_links WHERE link_code = %s LIMIT 1",
+            (clean_code,),
+        ).fetchone()
+        linked = bool(link_row)
+
         subjects = conn.execute("SELECT * FROM study_subjects ORDER BY code").fetchall()
         topics = conn.execute("SELECT * FROM study_topics ORDER BY name").fetchall()
         deadlines = conn.execute(
             "SELECT id, title, subject_id, due_date::text AS due_date, time_label, type, weight, completed "
-            "FROM study_deadlines ORDER BY due_date ASC"
+            "FROM study_deadlines WHERE link_code = %s ORDER BY due_date ASC",
+            (clean_code,),
         ).fetchall()
-        schedule_items = conn.execute("SELECT * FROM study_schedule_items").fetchall()
+        schedule_items = conn.execute(
+            "SELECT * FROM study_schedule_items WHERE link_code = %s",
+            (clean_code,),
+        ).fetchall()
         pref_rows = conn.execute("SELECT key, value FROM study_preferences").fetchall()
 
     preferences = {row["key"]: row["value"] for row in pref_rows}
     return {
+        "linked": linked,
         "subjects": subjects,
         "topics": topics,
         "deadlines": deadlines,
+        "schedule_items": schedule_items,
         "scheduleItems": schedule_items,
         "preferences": preferences,
     }
 
 
 @app.post("/api/reset")
-def reset_all_data() -> dict[str, str]:
-    """Delete all StudyOS records from Neon Postgres."""
+def reset_all_data(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, str]:
+    """Delete StudyOS records (scoped by link_code if provided, or all if omitted)."""
+    clean_code = str((payload or {}).get("code") or "").strip().upper()
     db = get_pool()
     with db.connection() as conn:
-        conn.execute("DELETE FROM study_deadlines")
-        conn.execute("DELETE FROM study_schedule_items")
-        conn.execute("DELETE FROM study_topics")
-        conn.execute("DELETE FROM study_subjects")
-        conn.execute("DELETE FROM study_preferences")
+        if clean_code:
+            conn.execute("DELETE FROM study_deadlines WHERE link_code = %s", (clean_code,))
+            conn.execute("DELETE FROM study_schedule_items WHERE link_code = %s", (clean_code,))
+            conn.execute("DELETE FROM telegram_links WHERE link_code = %s", (clean_code,))
+        else:
+            conn.execute("DELETE FROM study_deadlines")
+            conn.execute("DELETE FROM study_schedule_items")
+            conn.execute("DELETE FROM study_topics")
+            conn.execute("DELETE FROM study_subjects")
+            conn.execute("DELETE FROM study_preferences")
+            conn.execute("DELETE FROM telegram_links")
         conn.commit()
     return {"status": "reset"}
 
@@ -799,31 +867,84 @@ def telegram_webhook(
     now_ist = datetime.now(IST)
     today_ist = now_ist.date()
 
-    # 1. /today command
+    # 1. Handle /start <CODE> or /connect <CODE> pairing
+    pair_match = re.match(r"^/(?:start|connect)(?:@\w+)?\s+([A-Za-z0-9_-]{4,32})$", text, re.IGNORECASE)
+    if pair_match and chat_id is not None:
+        link_code = pair_match.group(1).strip().upper()
+        db = get_pool()
+        with db.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO telegram_links (chat_id, link_code)
+                VALUES (%s, %s)
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    link_code = EXCLUDED.link_code,
+                    linked_at = NOW()
+                """,
+                (chat_id, link_code),
+            )
+            conn.commit()
+        send_telegram_reply(
+            chat_id,
+            "✅ Connected to your StudyOS profile! Forward any deadline, exam schedule, or timetable PDF/photo here and it will sync only to your dashboard.",
+        )
+        return {"ok": True}
+
+    # 2. Handle plain /start (no code)
+    if text.lower().startswith("/start"):
+        send_telegram_reply(
+            chat_id,
+            "👋 Welcome to StudyOS! Click 'Connect Telegram' on your StudyOS dashboard to get your personal pairing link or /connect code.",
+        )
+        return {"ok": True}
+
+    # Ignore other slash commands except /today
+    if text.startswith("/") and not text.lower().startswith("/today"):
+        return {"ok": True}
+
+    # 3. Require a linked StudyOS profile for /today, messages, and file uploads
+    db = get_pool()
+    user_link_code: str | None = None
+    if chat_id is not None:
+        with db.connection() as conn:
+            link_row = conn.execute(
+                "SELECT link_code FROM telegram_links WHERE chat_id = %s",
+                (chat_id,),
+            ).fetchone()
+            if link_row:
+                user_link_code = link_row["link_code"]
+
+    if not user_link_code:
+        send_telegram_reply(
+            chat_id,
+            "⚠️ Your Telegram isn't connected to a StudyOS profile yet. Click 'Connect Telegram' on your dashboard and send your /connect code first.",
+        )
+        return {"ok": True}
+
+    # 4. /today command (scoped to user_link_code)
     if text.lower().startswith("/today"):
         day_key = now_ist.strftime("%a").lower()[:3]
         day_name = now_ist.strftime("%A, %b %d")
 
-        db = get_pool()
         with db.connection() as conn:
             classes = conn.execute(
                 """
                 SELECT title, time_label FROM study_schedule_items
-                WHERE day_key = %s
+                WHERE day_key = %s AND link_code = %s
                 ORDER BY time_label ASC
                 """,
-                (day_key,),
+                (day_key, user_link_code),
             ).fetchall()
 
             deadlines = conn.execute(
                 """
                 SELECT title, due_date::text AS due_date
                 FROM study_deadlines
-                WHERE completed = FALSE AND due_date >= %s
+                WHERE completed = FALSE AND due_date >= %s AND link_code = %s
                 ORDER BY due_date ASC
                 LIMIT 3
                 """,
-                (today_ist.isoformat(),),
+                (today_ist.isoformat(), user_link_code),
             ).fetchall()
 
             weakest = conn.execute(
@@ -862,17 +983,6 @@ def telegram_webhook(
             lines.append("• No topics synced yet")
 
         send_telegram_reply(chat_id, "\n".join(lines))
-        return {"ok": True}
-
-    # 2. Handle /start and ignore any other slash bot commands
-    if text.lower().startswith("/start"):
-        send_telegram_reply(
-            chat_id,
-            "👋 StudyOS Bot connected! Forward any deadline, send a timetable PDF/photo, or use /today.",
-        )
-        return {"ok": True}
-
-    if text.startswith("/"):
         return {"ok": True}
 
     # 3. Determine if media (PDF/Photo) or text message
@@ -958,8 +1068,8 @@ def telegram_webhook(
 
             conn.execute(
                 """
-                INSERT INTO study_schedule_items (id, day_key, category, time_label, title, subject_id, meta)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO study_schedule_items (id, day_key, category, time_label, title, subject_id, meta, link_code)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     f"sched_tg_{uuid4().hex[:8]}",
@@ -969,6 +1079,7 @@ def telegram_webhook(
                     s_title[:80],
                     None,
                     "Imported via Telegram",
+                    user_link_code,
                 ),
             )
             saved_classes += 1
@@ -986,8 +1097,8 @@ def telegram_webhook(
             resolved_subj = _resolve_subject_id(conn, subj_clean)
             conn.execute(
                 """
-                INSERT INTO study_deadlines (id, title, subject_id, due_date, time_label, type, weight, completed)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO study_deadlines (id, title, subject_id, due_date, time_label, type, weight, completed, link_code)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     f"dl_tg_{uuid4().hex[:8]}",
@@ -998,6 +1109,7 @@ def telegram_webhook(
                     "Telegram",
                     subj_clean or "Telegram",
                     False,
+                    user_link_code,
                 ),
             )
             saved_exams.append((e_title, subj_clean or "General", e_date))

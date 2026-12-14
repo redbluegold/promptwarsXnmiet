@@ -145,6 +145,17 @@
           </div>
         </div>
 
+        <button
+          type="button"
+          id="connect-telegram-btn"
+          class="connect-telegram-btn"
+          aria-haspopup="dialog"
+          title="Connect your personal Telegram bot"
+        >
+          <span class="tg-status-dot" aria-hidden="true"></span>
+          <span id="connect-telegram-label">Connect Telegram</span>
+        </button>
+
         <div id="active-user-pill" class="active-user-pill" title="Active local profile">
           <span id="active-user-avatar" class="user-avatar" aria-hidden="true">K</span>
           <span id="active-user-name" class="user-pill-name">Kanak</span>
@@ -823,6 +834,64 @@
           <button type="submit" class="planner-btn planner-btn-primary">Replace with Periods</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Connect Telegram Modal -->
+  <div id="telegram-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tg-modal-title">
+    <div id="telegram-modal" class="add-modal">
+      <div class="modal-header">
+        <div>
+          <span id="tg-modal-status-badge" class="onb-step-badge">Telegram Pairing</span>
+          <h3 id="tg-modal-title" class="modal-title">Connect Your Telegram</h3>
+        </div>
+        <button type="button" id="tg-modal-close" class="modal-close-btn" aria-label="Close modal">×</button>
+      </div>
+
+      <div id="tg-connect-panel" class="tg-modal-body">
+        <p class="tg-modal-desc">
+          Link your Telegram chat so forwarded deadlines, exam schedules, and timetable PDFs sync privately to this local profile only.
+        </p>
+
+        <div class="tg-method-card">
+          <div class="tg-method-title">Option 1 — 1-Click Connect</div>
+          <a
+            id="tg-deep-link-btn"
+            href="#"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="planner-btn planner-btn-primary tg-deep-link-btn"
+          >
+            Open Telegram &amp; Connect
+          </a>
+        </div>
+
+        <div class="tg-method-card">
+          <div class="tg-method-title">Option 2 — Manual Command</div>
+          <div class="tg-cmd-row">
+            <code id="tg-connect-cmd" class="tg-connect-cmd">/connect STUDY-XXXX</code>
+            <button type="button" id="tg-copy-cmd-btn" class="ghost-btn tg-copy-btn">Copy</button>
+          </div>
+        </div>
+
+        <div id="tg-polling-status" class="tg-polling-status">
+          <span class="tg-pulse-dot" aria-hidden="true"></span>
+          <span>Waiting for Telegram confirmation...</span>
+        </div>
+      </div>
+
+      <div id="tg-connected-panel" class="tg-modal-body hidden">
+        <div class="tg-connected-card">
+          <div class="tg-connected-title">✓ Telegram Connected</div>
+          <p class="tg-modal-desc">
+            Your Telegram is paired with code <code id="tg-connected-code" class="tg-connect-cmd">STUDY-XXXX</code>. Any deadlines or timetables you send to the bot will appear here automatically.
+          </p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="tg-disconnect-btn" class="ghost-btn danger-ghost-btn">Disconnect Telegram</button>
+          <button type="button" id="tg-connected-done-btn" class="planner-btn planner-btn-primary">Done</button>
+        </div>
+      </div>
     </div>
   </div>
 
