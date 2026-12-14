@@ -1235,34 +1235,67 @@
     const plannerStatusEl = document.getElementById("planner-status-text");
     const cramListEl = document.getElementById("cram-focus-list");
 
+    async function compressImageIfNeeded(file) {
+      if (!file || !file.type || !file.type.startsWith("image/")) {
+        return file;
+      }
+      try {
+        const bitmap = await createImageBitmap(file);
+        const maxDim = 1400;
+        const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+        const width = Math.max(1, Math.round(bitmap.width * scale));
+        const height = Math.max(1, Math.round(bitmap.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return file;
+        ctx.drawImage(bitmap, 0, 0, width, height);
+        bitmap.close();
+        const blob = await new Promise((resolve) =>
+          canvas.toBlob(resolve, "image/jpeg", 0.82)
+        );
+        if (!blob || blob.size >= file.size) return file;
+        const baseName = file.name.replace(/\.[^.]+$/, "");
+        return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
+      } catch {
+        return file;
+      }
+    }
+
     if (importTimetableBtn && timetableFileInput) {
       importTimetableBtn.addEventListener("click", () => {
         timetableFileInput.click();
       });
 
       timetableFileInput.addEventListener("change", async () => {
-        const file = timetableFileInput.files && timetableFileInput.files[0];
-        if (!file) return;
+        const rawFile = timetableFileInput.files && timetableFileInput.files[0];
+        if (!rawFile) return;
 
         const originalLabel = importTimetableBtn.textContent;
         importTimetableBtn.disabled = true;
         importTimetableBtn.textContent = "Importing...";
         if (plannerStatusEl) {
-          plannerStatusEl.textContent = `Parsing ${file.name} with Gemini AI...`;
+          plannerStatusEl.textContent = `Parsing ${rawFile.name} with Gemini AI...`;
         }
 
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 50000);
+
         try {
+          const file = await compressImageIfNeeded(rawFile);
           const formData = new FormData();
           formData.append("file", file);
 
           const res = await fetch("/api/parse-timetable", {
             method: "POST",
-            body: formData
+            body: formData,
+            signal: controller.signal
           });
 
           if (!res.ok) {
             const errText = await res.text();
-            throw new Error(`Import failed (${res.status}): ${errText.slice(0, 90)}`);
+            throw new Error(`Import failed (${res.status}): ${errText.slice(0, 120)}`);
           }
 
           const result = await res.json();
@@ -1313,14 +1346,18 @@
           refreshAllViews();
 
           if (plannerStatusEl) {
-            plannerStatusEl.textContent = `Imported ${importedCount} items from ${file.name}`;
+            plannerStatusEl.textContent = `Imported ${importedCount} items from ${rawFile.name}`;
           }
           showToast(`✓ Imported ${importedCount} timetable items locally.`);
         } catch (err) {
           if (plannerStatusEl) {
-            plannerStatusEl.textContent = err.message || "Failed to import timetable.";
+            plannerStatusEl.textContent =
+              err.name === "AbortError"
+                ? "Import timed out. Try a smaller or clearer image/PDF."
+                : err.message || "Failed to import timetable.";
           }
         } finally {
+          clearTimeout(timeoutId);
           importTimetableBtn.disabled = false;
           importTimetableBtn.textContent = originalLabel;
           timetableFileInput.value = "";

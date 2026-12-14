@@ -31,7 +31,7 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 ALLOWED_MIME_TYPES = {"application/pdf", "image/png", "image/jpeg", "image/webp"}
 
 pool: ConnectionPool | None = None
-http_client = httpx.Client(timeout=15.0)
+http_client = httpx.Client(timeout=httpx.Timeout(35.0, connect=10.0))
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS study_subjects (
