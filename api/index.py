@@ -289,15 +289,21 @@ def call_gemini_json(
         "gemini-2.0-flash-lite",
     ]
 
+    all_404 = True
     last_error = "All Gemini models failed"
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             resp = http_client.post(url, params=params, headers=headers, json=body, timeout=15.0)
         except httpx.TimeoutException as exc:
+            all_404 = False
             last_error = f"Timeout on {model}: {exc}"
             continue
-        if resp.status_code in (404, 429, 500, 503):
+        if resp.status_code == 404:
+            last_error = f"HTTP 404: {resp.text[:140]}"
+            continue
+        all_404 = False
+        if resp.status_code in (429, 500, 503):
             last_error = f"HTTP {resp.status_code}: {resp.text[:140]}"
             continue
         if resp.status_code >= 400:
@@ -306,6 +312,34 @@ def call_gemini_json(
         data = resp.json()
         raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
         return _parse_gemini_json(raw_text)
+
+    if all_404:
+        models_resp = http_client.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params=params,
+            timeout=10.0,
+        )
+        if models_resp.status_code == 200:
+            excluded = ("image", "tts", "audio", "embedding")
+            candidates = models_resp.json().get("models", [])
+            picked = next(
+                (
+                    m.get("name", "")
+                    for m in candidates
+                    if "generateContent" in m.get("supportedGenerationMethods", [])
+                    and "flash" in m.get("name", "").lower()
+                    and not any(x in m.get("name", "").lower() for x in excluded)
+                ),
+                None,
+            )
+            if picked:
+                fallback_url = f"https://generativelanguage.googleapis.com/v1beta/{picked}:generateContent"
+                resp = http_client.post(fallback_url, params=params, headers=headers, json=body, timeout=15.0)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:140]}")
+                data = resp.json()
+                raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+                return _parse_gemini_json(raw_text)
 
     raise RuntimeError(last_error)
 
@@ -988,8 +1022,9 @@ def telegram_webhook(
 
 
 @app.post("/api/parse-timetable")
+@app.post("/api/import-timetable")
 async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
-    """Extract class/lecture schedule items from an uploaded timetable PDF or image via Gemini."""
+    """Extract class/lecture schedule items and exams from an uploaded timetable PDF or image via Gemini."""
     file_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -1014,12 +1049,14 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
             detail="Unsupported file type. Upload a PDF, PNG, JPG, or WEBP file.",
         )
 
+    today_ist = datetime.now(IST).date()
     prompt = (
-        "Extract every class, lecture, lab, or tutorial session from this timetable. "
-        "Return ONLY a valid JSON array where each object has exact keys: "
-        '"title" (string), "day" (full weekday name like "Monday"), '
-        '"start_time" (24h HH:MM like "09:00"), and "end_time" (24h HH:MM like "10:00"). '
-        "If no schedule items are found, return []."
+        f"Today's date is {today_ist.isoformat()} ({today_ist.strftime('%A')}). "
+        "Extract every class, lecture, lab, tutorial session, and exam/deadline from this timetable. "
+        "Return ONLY a valid JSON object with exact keys: "
+        '"schedule_items": [{"title": "...", "day": "Monday", "start_time": "09:00", "end_time": "10:00"}], '
+        '"exams": [{"title": "...", "subject": "...", "due_date": "YYYY-MM-DD"}]. '
+        "If none are found for a key, return an empty list []."
     )
 
     try:
@@ -1036,49 +1073,106 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
             detail=f"Gemini timetable parsing failed: {exc}",
         ) from exc
 
-    if not isinstance(extracted, list):
+    if isinstance(extracted, list):
+        raw_schedule = extracted
+        raw_exams: list[Any] = []
+    elif isinstance(extracted, dict):
+        raw_schedule = extracted.get("schedule_items") or []
+        raw_exams = extracted.get("exams") or []
+    else:
         raise HTTPException(status_code=502, detail="Unexpected Gemini response format.")
 
-    db = get_pool()
     imported_items: list[dict[str, Any]] = []
+    imported_exams: list[dict[str, Any]] = []
 
-    with db.connection() as conn:
-        for entry in extracted:
-            if not isinstance(entry, dict):
-                continue
-            title = str(entry.get("title") or "").strip()
-            day_raw = str(entry.get("day") or "").strip().lower()
-            day_key = DAY_NAME_TO_KEY.get(day_raw)
-            start_time = str(entry.get("start_time") or "").strip()
-            end_time = str(entry.get("end_time") or "").strip()
+    for entry in raw_schedule:
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title") or "").strip()
+        day_raw = str(entry.get("day") or "").strip().lower()
+        day_key = DAY_NAME_TO_KEY.get(day_raw)
+        start_time = str(entry.get("start_time") or "").strip()
+        end_time = str(entry.get("end_time") or "").strip()
 
-            if not title or not day_key or not start_time or not end_time:
-                continue
+        if not title or not day_key or not start_time or not end_time:
+            continue
 
-            time_label = f"{start_time}–{end_time}"
-            item_id = f"sched_ai_{uuid4().hex[:8]}"
-            row = conn.execute(
-                """
-                INSERT INTO study_schedule_items (id, day_key, category, time_label, title, subject_id, meta)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                RETURNING *
-                """,
-                (
-                    item_id,
-                    day_key,
-                    "lecture",
-                    time_label,
-                    title[:80],
-                    None,
-                    "Imported via Gemini",
-                ),
-            ).fetchone()
-            imported_items.append(row)
+        time_label = f"{start_time}–{end_time}"
+        item_id = f"sched_ai_{uuid4().hex[:8]}"
+        imported_items.append(
+            {
+                "id": item_id,
+                "day_key": day_key,
+                "category": "lecture",
+                "time_label": time_label,
+                "title": title[:80],
+                "subject_id": None,
+                "meta": "Imported via Gemini",
+            }
+        )
 
-        conn.commit()
+    for ex in raw_exams:
+        if not isinstance(ex, dict):
+            continue
+        ex_title = str(ex.get("title") or "").strip()
+        ex_subj = str(ex.get("subject") or "").strip()
+        ex_due = _normalize_due_date(str(ex.get("due_date") or ""), today_ist)
+        if not ex_title:
+            continue
+        imported_exams.append(
+            {
+                "id": f"dl_ai_{uuid4().hex[:8]}",
+                "title": ex_title[:120],
+                "subject_id": None,
+                "due_date": str(ex_due),
+                "time_label": "09:30 AM",
+                "type": "Exam",
+                "weight": ex_subj or "Timetable Import",
+                "completed": False,
+            }
+        )
+
+    if pool is not None:
+        with pool.connection() as conn:
+            for item in imported_items:
+                conn.execute(
+                    """
+                    INSERT INTO study_schedule_items (id, day_key, category, time_label, title, subject_id, meta)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        item["id"],
+                        item["day_key"],
+                        item["category"],
+                        item["time_label"],
+                        item["title"],
+                        item["subject_id"],
+                        item["meta"],
+                    ),
+                )
+            for ex_item in imported_exams:
+                conn.execute(
+                    """
+                    INSERT INTO study_deadlines (id, title, subject_id, due_date, time_label, type, weight, completed)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        ex_item["id"],
+                        ex_item["title"],
+                        ex_item["subject_id"],
+                        ex_item["due_date"],
+                        ex_item["time_label"],
+                        ex_item["type"],
+                        ex_item["weight"],
+                        ex_item["completed"],
+                    ),
+                )
+            conn.commit()
 
     return {
         "status": "imported",
-        "count": len(imported_items),
+        "count": len(imported_items) + len(imported_exams),
         "items": imported_items,
+        "schedule_items": imported_items,
+        "exams": imported_exams,
     }

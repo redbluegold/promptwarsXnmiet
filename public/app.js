@@ -294,14 +294,22 @@
 
     activeExtracurriculars = [];
 
-    const extraSchedule = customEntries.scheduleItems.map((item) => ({
-      dayKey: item.day_key || item.dayKey,
-      category: item.category,
-      time: item.time_label || item.time,
-      title: item.title,
-      subjectId: item.subject_id ?? item.subjectId ?? null,
-      meta: item.meta || ""
-    }));
+    const extraSchedule = customEntries.scheduleItems.map((item, idx) => {
+      if (!item.id) {
+        item.id = `sched_local_${idx}_${slugifyId("item", item.title || "block")}`;
+      }
+      return {
+        id: item.id,
+        dayKey: item.day_key || item.dayKey,
+        dateIso: item.date_iso || item.dateIso || null,
+        excludedDates: Array.isArray(item.excludedDates) ? item.excludedDates : [],
+        category: item.category,
+        time: item.time_label || item.time,
+        title: item.title,
+        subjectId: item.subject_id ?? item.subjectId ?? null,
+        meta: item.meta || ""
+      };
+    });
 
     const emptyWeekDays = [
       { key: "mon", label: "Mon" },
@@ -917,7 +925,13 @@
       const isPast = dateObj.getTime() < TODAY.getTime();
       const isToday = dateObj.getTime() === TODAY.getTime();
 
-      const items = templateDay.items.map((item) => ({ ...item }));
+      const items = templateDay.items
+        .filter((item) => {
+          if (item.dateIso) return item.dateIso === isoDate;
+          if (Array.isArray(item.excludedDates) && item.excludedDates.includes(isoDate)) return false;
+          return true;
+        })
+        .map((item) => ({ ...item }));
 
       // Add auto-planned study blocks mapped to this day of week
       for (const block of studyBlocks) {
@@ -1050,7 +1064,11 @@
                 }
 
                 return `
-                  <div class="schedule-card ${cramClass}">
+                  <div
+                    class="schedule-card ${item.id ? "is-clickable" : ""} ${cramClass}"
+                    ${item.id ? `data-sched-id="${escapeHtml(item.id)}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}"` : ""}
+                    ${item.id ? 'role="button" tabindex="0"' : ""}
+                  >
                     <div class="sched-top-row">
                       <span class="sched-time-group">
                         <span class="status-dot ${dotClass}" aria-hidden="true"></span>
@@ -1244,7 +1262,16 @@
           }
 
           const result = await res.json();
-          const importedCount = typeof result.count === "number" ? result.count : 0;
+          const importedSchedule = Array.isArray(result.schedule_items)
+            ? result.schedule_items
+            : Array.isArray(result.items)
+              ? result.items
+              : [];
+          const importedExams = Array.isArray(result.exams) ? result.exams : [];
+          const importedCount =
+            typeof result.count === "number"
+              ? result.count
+              : importedSchedule.length + importedExams.length;
 
           if (!activeCategories.has("lecture")) {
             activeCategories.add("lecture");
@@ -1253,10 +1280,38 @@
             if (lecChip) lecChip.classList.add("active");
           }
 
-          await syncFromBackend();
-          if (plannerStatusEl) {
-            plannerStatusEl.textContent = `Imported ${importedCount} classes from ${file.name}`;
+          const seen = new Set(currentUserData.syncedIds || []);
+          for (const item of importedSchedule) {
+            if (!item || !item.id) continue;
+            seen.add(`sched:${item.id}`);
+            if (!currentUserData.schedule_items.some((x) => x.id === item.id)) {
+              currentUserData.schedule_items.push(item);
+            }
           }
+          for (const ex of importedExams) {
+            if (!ex || !ex.id) continue;
+            seen.add(`dl:${ex.id}`);
+            if (!currentUserData.deadlines.some((x) => x.id === ex.id)) {
+              currentUserData.deadlines.push(ex);
+            }
+          }
+          currentUserData.syncedIds = Array.from(seen);
+
+          if (activeUserId) {
+            saveUserData(activeUserId, currentUserData);
+          }
+          customEntries = {
+            subjects: currentUserData.subjects,
+            topics: currentUserData.topics,
+            deadlines: currentUserData.deadlines,
+            scheduleItems: currentUserData.schedule_items
+          };
+          refreshAllViews();
+
+          if (plannerStatusEl) {
+            plannerStatusEl.textContent = `Imported ${importedCount} items from ${file.name}`;
+          }
+          showToast(`✓ Imported ${importedCount} timetable items locally.`);
         } catch (err) {
           if (plannerStatusEl) {
             plannerStatusEl.textContent = err.message || "Failed to import timetable.";
@@ -2999,13 +3054,6 @@
 
         const branch = (document.getElementById("onb-branch")?.value || "B.Tech CSE").trim();
         const semester = (document.getElementById("onb-semester")?.value || "Semester 1").trim();
-        const rawSubjects = (subjectsInput?.value || "")
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const subjectNames = rawSubjects.length
-          ? rawSubjects
-          : ["Engineering Maths", "C Programming", "Electrical"];
 
         const checkedDays = Array.from(
           document.querySelectorAll('#onb-college-days input[type="checkbox"]:checked')
@@ -3020,101 +3068,40 @@
         const examTitle = (document.getElementById("onb-exam-title")?.value || "").trim();
         const examDate = document.getElementById("onb-exam-date")?.value || "";
 
-        // Reset current user's collections before populating starter format
-        const baseScoreA =
-          focusMode === "End-Sem Exams" ? 54 : focusMode === "Unit Test Prep" ? 60 : 74;
-        const baseScoreB =
-          focusMode === "End-Sem Exams" ? 61 : focusMode === "Unit Test Prep" ? 66 : 80;
-
         const newSubjects = [];
         const newTopics = [];
         const newSchedule = [];
         const newDeadlines = [];
 
-        subjectNames.forEach((name, idx) => {
-          const code =
-            name
-              .replace(/[^a-zA-Z0-9]/g, "")
-              .slice(0, 4)
-              .toUpperCase() +
-            (101 + idx);
-          const subjId = slugifyId("subj", name);
-
-          newSubjects.push({
-            id: subjId,
-            code,
-            name,
-            shortName: name.length > 18 ? name.slice(0, 18).trim() : name,
-            credits: 4,
-            color: "#38BDF8"
+        collegeDays.forEach((dayKey) => {
+          newSchedule.push({
+            id: slugifyId("sched", `college_${dayKey}`),
+            dayKey,
+            category: "lecture",
+            time: `${startStr}–${endStr}`,
+            title: "College Time",
+            subjectId: null,
+            meta: "College Hours"
           });
 
-          const foundId = slugifyId("topic", `${name}_core`);
-          const advId = slugifyId("topic", `${name}_app`);
-          newTopics.push(
-            {
-              id: foundId,
-              subjectId: subjId,
-              name: `${name} Foundations`,
-              score: baseScoreA,
-              prerequisites: [],
-              estHours: 2.0,
-              summary: `Core fundamentals for ${name}.`
-            },
-            {
-              id: advId,
-              subjectId: subjId,
-              name: `${name} Problem Solving`,
-              score: baseScoreB,
-              prerequisites: [foundId],
-              estHours: 2.5,
-              summary: `Applied problem sets for ${name}.`
-            }
-          );
-
-          activeGraphGroups.add(subjId);
-        });
-
-        // Distribute subjects across selected college days within college hours
-        const [sh, sm] = startStr.split(":").map(Number);
-        const [eh, em] = endStr.split(":").map(Number);
-        const startMins = sh * 60 + sm;
-        const endMins = Math.max(startMins + 120, eh * 60 + em);
-
-        collegeDays.forEach((dayKey, dIdx) => {
-          // 2 lectures per college day rotating through subjects
-          for (let slotIdx = 0; slotIdx < 2; slotIdx++) {
-            const subj = newSubjects[(dIdx + slotIdx) % newSubjects.length];
-            const slotStart = startMins + slotIdx * 75;
-            if (slotStart + 55 > endMins) continue;
-            const slotEnd = slotStart + 55;
+          if (studySlot) {
             newSchedule.push({
+              id: slugifyId("sched", `study_${dayKey}`),
               dayKey,
-              category: "lecture",
-              time: `${formatMinutes24(slotStart)}–${formatMinutes24(slotEnd)}`,
-              title: `${subj.name} Lecture`,
-              subjectId: subj.id,
-              meta: subj.code
+              category: "study",
+              time: studySlot,
+              title: "Self-Study Window",
+              subjectId: null,
+              meta: `${focusMode} • Daily Slot`
             });
           }
-
-          // Daily self-study block in preferred window
-          const focusSubj = newSubjects[dIdx % newSubjects.length];
-          newSchedule.push({
-            dayKey,
-            category: "study",
-            time: studySlot,
-            title: `Self-Study: ${focusSubj.name}`,
-            subjectId: focusSubj.id,
-            meta: `${focusMode} • Daily Slot`
-          });
         });
 
         if (examTitle && examDate) {
           newDeadlines.push({
             id: slugifyId("dl", examTitle),
             title: examTitle,
-            subjectId: newSubjects[0] ? newSubjects[0].id : null,
+            subjectId: null,
             dueDate: examDate,
             time: "09:30 AM",
             type: "Exam",
@@ -3127,7 +3114,7 @@
         currentUserData.schedule_items = newSchedule;
         currentUserData.deadlines = newDeadlines;
         currentUserData.preferences.program = `${branch} • ${semester}`;
-        currentUserData.preferences.graphFilters = Array.from(activeGraphGroups);
+        currentUserData.preferences.graphFilters = [];
         currentUserData.preferences.autoPlannedBlocks = [];
 
         customEntries = {
@@ -3150,12 +3137,81 @@
   // ---------------------------------------------------------------------------
   // Saved Locally Popover, Export/Import Backup & Logout
   // ---------------------------------------------------------------------------
+  async function restoreBackupFromFile(file, { autoLogin = false } = {}) {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const importedData = parsed && typeof parsed === "object" ? parsed.data || parsed : null;
+    if (!importedData || typeof importedData !== "object") {
+      throw new Error("Invalid backup file");
+    }
+
+    const hasRecognizedKeys =
+      "deadlines" in importedData ||
+      "schedule_items" in importedData ||
+      "subjects" in importedData ||
+      "topics" in importedData ||
+      "preferences" in importedData;
+    if (!hasRecognizedKeys) {
+      throw new Error("Unrecognized StudyOS backup format");
+    }
+
+    let targetUser = activeUser;
+    if (autoLogin || !targetUser) {
+      const importedUser = parsed.user && typeof parsed.user === "object" ? parsed.user : {};
+      const email = String(importedUser.email || `imported_${Date.now()}@local`).trim();
+      const name = String(importedUser.name || importedData.preferences?.name || "Restored Student").trim();
+      const userId = String(importedUser.id || deriveUserId(email));
+
+      const users = readUsers();
+      const existingIdx = users.findIndex((u) => u.id === userId);
+      const profile = {
+        id: userId,
+        name,
+        email,
+        createdAt: importedUser.createdAt || new Date().toISOString(),
+        onboardingComplete: true
+      };
+      if (existingIdx >= 0) {
+        users[existingIdx] = { ...users[existingIdx], ...profile, onboardingComplete: true };
+      } else {
+        users.push(profile);
+      }
+      writeUsers(users);
+      targetUser = profile;
+      activeUserId = userId;
+      activeUser = profile;
+      writeRawStorage(ACTIVE_USER_KEY, userId);
+    }
+
+    const base = createBlankUserData(targetUser);
+    currentUserData = {
+      deadlines: Array.isArray(importedData.deadlines) ? importedData.deadlines : [],
+      schedule_items: Array.isArray(importedData.schedule_items) ? importedData.schedule_items : [],
+      subjects: Array.isArray(importedData.subjects) ? importedData.subjects : [],
+      topics: Array.isArray(importedData.topics) ? importedData.topics : [],
+      syncedIds: Array.isArray(importedData.syncedIds) ? importedData.syncedIds : [],
+      preferences: { ...base.preferences, ...(importedData.preferences || {}) }
+    };
+
+    saveUserData(targetUser.id, currentUserData);
+    if (autoLogin) {
+      showDashboardForUser(targetUser);
+      showToast(`✓ Restored ${targetUser.name}'s backup locally.`);
+    } else {
+      loadActiveProfileIntoMemory(targetUser);
+      refreshAllViews();
+      showToast("✓ Backup restored to your local profile.");
+    }
+  }
+
   function initPrivacyAndProfileControls() {
     const savedBtn = document.getElementById("saved-locally-btn");
     const popover = document.getElementById("privacy-popover");
     const exportBtn = document.getElementById("export-backup-btn");
     const importBtn = document.getElementById("import-backup-btn");
     const importInput = document.getElementById("import-backup-input");
+    const loginImportBtn = document.getElementById("login-import-btn");
+    const loginImportInput = document.getElementById("login-import-input");
     const logoutBtn = document.getElementById("logout-btn");
 
     if (savedBtn && popover) {
@@ -3202,31 +3258,27 @@
         const file = importInput.files && importInput.files[0];
         if (!file || !activeUserId) return;
         try {
-          const text = await file.text();
-          const parsed = JSON.parse(text);
-          const importedData = parsed.data || parsed;
-          if (!importedData || typeof importedData !== "object") {
-            throw new Error("Invalid backup file");
-          }
-
-          const base = createBlankUserData(activeUser);
-          currentUserData = {
-            deadlines: Array.isArray(importedData.deadlines) ? importedData.deadlines : [],
-            schedule_items: Array.isArray(importedData.schedule_items) ? importedData.schedule_items : [],
-            subjects: Array.isArray(importedData.subjects) ? importedData.subjects : [],
-            topics: Array.isArray(importedData.topics) ? importedData.topics : [],
-            syncedIds: Array.isArray(importedData.syncedIds) ? importedData.syncedIds : [],
-            preferences: { ...base.preferences, ...(importedData.preferences || {}) }
-          };
-          saveUserData(activeUserId, currentUserData);
-          loadActiveProfileIntoMemory(activeUser);
-          refreshAllViews();
+          await restoreBackupFromFile(file, { autoLogin: false });
           if (popover) popover.classList.add("hidden");
-          showToast("✓ Backup restored to your local profile.");
         } catch {
           showToast("⚠️ Could not import backup JSON file.");
         } finally {
           importInput.value = "";
+        }
+      });
+    }
+
+    if (loginImportBtn && loginImportInput) {
+      loginImportBtn.addEventListener("click", () => loginImportInput.click());
+      loginImportInput.addEventListener("change", async () => {
+        const file = loginImportInput.files && loginImportInput.files[0];
+        if (!file) return;
+        try {
+          await restoreBackupFromFile(file, { autoLogin: true });
+        } catch {
+          showToast("⚠️ Invalid StudyOS backup JSON file.");
+        } finally {
+          loginImportInput.value = "";
         }
       });
     }
@@ -3239,6 +3291,265 @@
         showLoginScreen();
       });
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Schedule Block Edit & Split ("College Time" -> Periods / Lectures)
+  // ---------------------------------------------------------------------------
+  function initBlockModal() {
+    const weeklyGrid = document.getElementById("weekly-grid");
+    const backdrop = document.getElementById("block-modal-backdrop");
+    const closeBtn = document.getElementById("block-modal-close");
+    const editCancelBtn = document.getElementById("edit-block-cancel");
+    const splitCancelBtn = document.getElementById("split-block-cancel");
+    const deleteBtn = document.getElementById("delete-block-btn");
+    const errorEl = document.getElementById("block-modal-error");
+    const metaEl = document.getElementById("block-modal-meta");
+    const titleEl = document.getElementById("block-modal-title");
+
+    const editForm = document.getElementById("form-edit-block");
+    const splitForm = document.getElementById("form-split-block");
+    const editTitleInput = document.getElementById("edit-block-title");
+    const editStartInput = document.getElementById("edit-block-start");
+    const editEndInput = document.getElementById("edit-block-end");
+
+    const splitList = document.getElementById("split-periods-list");
+    const addPeriodBtn = document.getElementById("add-split-period-btn");
+    const tabBtns = Array.from(document.querySelectorAll("[data-block-tab]"));
+
+    if (!weeklyGrid || !backdrop || !editForm || !splitForm) return;
+
+    let selectedBlockId = null;
+    let selectedDayIso = null;
+    let selectedDayKey = null;
+
+    function parseTimeRange(rangeStr) {
+      const parts = String(rangeStr || "")
+        .replace(/\s+/g, "")
+        .split(/[–-]/);
+      const start = /^\d{2}:\d{2}$/.test(parts[0] || "") ? parts[0] : "09:00";
+      const end = /^\d{2}:\d{2}$/.test(parts[1] || "") ? parts[1] : "10:00";
+      return { start, end };
+    }
+
+    function setBlockTab(tabName) {
+      tabBtns.forEach((btn) => {
+        const isActive = btn.dataset.blockTab === tabName;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-selected", String(isActive));
+      });
+      editForm.classList.toggle("hidden", tabName !== "edit");
+      splitForm.classList.toggle("hidden", tabName !== "split");
+      if (errorEl) errorEl.classList.add("hidden");
+    }
+
+    function appendPeriodRow(start = "09:00", end = "10:00", title = "") {
+      if (!splitList) return;
+      const row = document.createElement("div");
+      row.className = "split-period-row";
+      row.innerHTML = `
+        <input type="time" class="frost-input split-start" value="${escapeHtml(start)}" required />
+        <input type="time" class="frost-input split-end" value="${escapeHtml(end)}" required />
+        <input type="text" class="frost-input split-title" placeholder="Subject / Lecture" value="${escapeHtml(title)}" maxlength="60" required />
+        <button type="button" class="split-remove-btn" aria-label="Remove period">×</button>
+      `;
+      const removeBtn = row.querySelector(".split-remove-btn");
+      if (removeBtn) {
+        removeBtn.addEventListener("click", () => {
+          if (splitList.children.length > 1) {
+            row.remove();
+          }
+        });
+      }
+      splitList.appendChild(row);
+    }
+
+    function closeBlockModal() {
+      backdrop.classList.add("hidden");
+      selectedBlockId = null;
+      selectedDayIso = null;
+      selectedDayKey = null;
+    }
+
+    function openBlockModal(schedId, dayIso, dayKey) {
+      const block = currentUserData.schedule_items.find((item) => item.id === schedId);
+      if (!block) return;
+
+      selectedBlockId = schedId;
+      selectedDayIso = dayIso;
+      selectedDayKey = dayKey || block.dayKey || block.day_key;
+
+      const { start, end } = parseTimeRange(block.time || block.time_label);
+      if (metaEl) metaEl.textContent = `${String(selectedDayKey || "").toUpperCase()} • ${dayIso || ""}`;
+      if (titleEl) titleEl.textContent = block.title || "Edit Schedule Block";
+      if (editTitleInput) editTitleInput.value = block.title || "";
+      if (editStartInput) editStartInput.value = start;
+      if (editEndInput) editEndInput.value = end;
+
+      if (splitList) {
+        splitList.innerHTML = "";
+        const [sh, sm] = start.split(":").map(Number);
+        const startMins = sh * 60 + sm;
+        const [eh, em] = end.split(":").map(Number);
+        const endMins = Math.max(startMins + 60, eh * 60 + em);
+
+        for (let i = 0; i < 2; i++) {
+          const pStart = startMins + i * 60;
+          const pEnd = Math.min(endMins, pStart + 60);
+          if (pStart < pEnd) {
+            appendPeriodRow(formatMinutes24(pStart), formatMinutes24(pEnd), "");
+          }
+        }
+        if (splitList.children.length === 0) {
+          appendPeriodRow(start, end, "");
+        }
+      }
+
+      setBlockTab("edit");
+      backdrop.classList.remove("hidden");
+    }
+
+    tabBtns.forEach((btn) => {
+      btn.addEventListener("click", () => setBlockTab(btn.dataset.blockTab));
+    });
+
+    if (addPeriodBtn) {
+      addPeriodBtn.addEventListener("click", () => {
+        const rows = splitList ? splitList.querySelectorAll(".split-period-row") : [];
+        let nextStart = "11:00";
+        let nextEnd = "12:00";
+        if (rows.length > 0) {
+          const lastEnd = rows[rows.length - 1].querySelector(".split-end")?.value || "10:00";
+          const [lh, lm] = lastEnd.split(":").map(Number);
+          const mins = lh * 60 + lm;
+          nextStart = formatMinutes24(mins);
+          nextEnd = formatMinutes24(mins + 60);
+        }
+        appendPeriodRow(nextStart, nextEnd, "");
+      });
+    }
+
+    weeklyGrid.addEventListener("click", (e) => {
+      if (e.target.closest(".deadline-check") || e.target.closest(".sched-title-row")) return;
+      const card = e.target.closest(".schedule-card.is-clickable");
+      if (!card) return;
+      openBlockModal(card.dataset.schedId, card.dataset.dayIso, card.dataset.dayKey);
+    });
+
+    weeklyGrid.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const card = e.target.closest(".schedule-card.is-clickable");
+      if (!card) return;
+      e.preventDefault();
+      openBlockModal(card.dataset.schedId, card.dataset.dayIso, card.dataset.dayKey);
+    });
+
+    [closeBtn, editCancelBtn, splitCancelBtn].forEach((btn) => {
+      if (btn) btn.addEventListener("click", closeBlockModal);
+    });
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) closeBlockModal();
+    });
+
+    if (deleteBtn) {
+      deleteBtn.addEventListener("click", () => {
+        if (!selectedBlockId || !activeUserId) return;
+        currentUserData.schedule_items = currentUserData.schedule_items.filter(
+          (item) => item.id !== selectedBlockId
+        );
+        customEntries.scheduleItems = currentUserData.schedule_items;
+        saveUserData(activeUserId, currentUserData);
+        closeBlockModal();
+        refreshAllViews();
+        showToast("✓ Schedule block deleted.");
+      });
+    }
+
+    editForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!selectedBlockId || !activeUserId) return;
+      const nextTitle = (editTitleInput?.value || "").trim();
+      const nextStart = editStartInput?.value || "";
+      const nextEnd = editEndInput?.value || "";
+
+      if (!nextTitle || !nextStart || !nextEnd || nextStart >= nextEnd) {
+        if (errorEl) {
+          errorEl.textContent = "Enter a valid title and end time after start time.";
+          errorEl.classList.remove("hidden");
+        }
+        return;
+      }
+
+      const idx = currentUserData.schedule_items.findIndex((item) => item.id === selectedBlockId);
+      if (idx >= 0) {
+        currentUserData.schedule_items[idx] = {
+          ...currentUserData.schedule_items[idx],
+          title: nextTitle,
+          time: `${nextStart}–${nextEnd}`,
+          time_label: `${nextStart}–${nextEnd}`
+        };
+      }
+      customEntries.scheduleItems = currentUserData.schedule_items;
+      saveUserData(activeUserId, currentUserData);
+      closeBlockModal();
+      refreshAllViews();
+      showToast("✓ Schedule block updated.");
+    });
+
+    splitForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!selectedBlockId || !activeUserId) return;
+
+      const rows = Array.from(splitList ? splitList.querySelectorAll(".split-period-row") : []);
+      const periods = [];
+      for (const row of rows) {
+        const pStart = row.querySelector(".split-start")?.value || "";
+        const pEnd = row.querySelector(".split-end")?.value || "";
+        const pTitle = (row.querySelector(".split-title")?.value || "").trim();
+        if (!pTitle || !pStart || !pEnd || pStart >= pEnd) {
+          if (errorEl) {
+            errorEl.textContent = "Every period needs a title and valid start/end times.";
+            errorEl.classList.remove("hidden");
+          }
+          return;
+        }
+        periods.push({ start: pStart, end: pEnd, title: pTitle });
+      }
+
+      const scope =
+        document.querySelector('input[name="split-scope"]:checked')?.value || "this-day";
+      const targetIdx = currentUserData.schedule_items.findIndex((item) => item.id === selectedBlockId);
+      if (targetIdx < 0) return;
+
+      const targetItem = currentUserData.schedule_items[targetIdx];
+      const dayKey = selectedDayKey || targetItem.dayKey || targetItem.day_key;
+
+      if (scope === "this-day" && selectedDayIso && !targetItem.dateIso && !targetItem.date_iso) {
+        const excluded = Array.isArray(targetItem.excludedDates) ? [...targetItem.excludedDates] : [];
+        if (!excluded.includes(selectedDayIso)) excluded.push(selectedDayIso);
+        currentUserData.schedule_items[targetIdx] = { ...targetItem, excludedDates: excluded };
+      } else {
+        currentUserData.schedule_items.splice(targetIdx, 1);
+      }
+
+      const created = periods.map((p, i) => ({
+        id: `${slugifyId("sched", p.title)}_${i}`,
+        dayKey,
+        ...(scope === "this-day" && selectedDayIso ? { dateIso: selectedDayIso } : {}),
+        category: "lecture",
+        time: `${p.start}–${p.end}`,
+        title: p.title,
+        subjectId: null,
+        meta: scope === "this-day" ? "Period (This Day)" : "Period (Weekly)"
+      }));
+
+      currentUserData.schedule_items.push(...created);
+      customEntries.scheduleItems = currentUserData.schedule_items;
+      saveUserData(activeUserId, currentUserData);
+      closeBlockModal();
+      refreshAllViews();
+      showToast(`✓ Split into ${created.length} periods.`);
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -3356,6 +3667,7 @@
     initLoginScreen();
     initOnboardingWizard();
     initPrivacyAndProfileControls();
+    initBlockModal();
     initResetButton();
 
     if (activeUser) {

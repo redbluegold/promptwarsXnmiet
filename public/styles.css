@@ -169,10 +169,11 @@ body {
 
 .nav-inner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 8px 18px;
-  gap: 16px;
+  gap: 12px 16px;
 }
 
 .nav-brand {
@@ -1877,6 +1878,7 @@ body {
 
 .nav-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
@@ -2762,4 +2764,101 @@ body {
   .monthly-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* ==========================================================================
+   Login Import Backup & Schedule Block Edit/Split Modal
+   ========================================================================== */
+
+.login-import-row {
+  margin-top: 12px;
+  display: flex;
+  justify-content: center;
+}
+
+.login-import-btn {
+  width: 100%;
+  justify-content: center;
+  font-size: 0.78rem;
+  color: var(--text-body);
+}
+
+.schedule-card.is-clickable {
+  cursor: pointer;
+}
+
+.schedule-card.is-clickable:hover {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.block-modal-footer {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.danger-ghost-btn {
+  color: var(--dot-red);
+  border-color: rgba(248, 113, 113, 0.28);
+}
+
+.danger-ghost-btn:hover {
+  background: rgba(248, 113, 113, 0.1);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: var(--dot-red);
+}
+
+.split-periods-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.split-add-btn {
+  padding: 4px 10px;
+  font-size: 0.74rem;
+}
+
+.split-periods-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.split-period-row {
+  display: grid;
+  grid-template-columns: 96px 96px minmax(0, 1fr) 28px;
+  gap: 6px;
+  align-items: center;
+}
+
+.split-period-row .frost-input {
+  padding: 7px 8px;
+  font-size: 0.78rem;
+}
+
+.split-remove-btn {
+  height: 30px;
+  width: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: transparent;
+  color: var(--text-meta);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.9rem;
+}
+
+.split-remove-btn:hover {
+  color: var(--dot-red);
+  border-color: rgba(248, 113, 113, 0.4);
+}
+
+.split-scope-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }

@@ -68,6 +68,13 @@
           </button>
         </form>
 
+        <div class="login-import-row">
+          <button type="button" id="login-import-btn" class="ghost-btn login-import-btn">
+            Import Old Data (.json)
+          </button>
+          <input type="file" id="login-import-input" accept=".json,application/json" class="hidden" />
+        </div>
+
         <div id="saved-profiles-wrap" class="saved-profiles-wrap hidden">
           <div class="saved-profiles-label">Saved Local Profiles</div>
           <div id="saved-profiles-list" class="saved-profiles-list"></div>
@@ -740,6 +747,82 @@
           <button type="button" id="onb-generate-btn" class="planner-btn planner-btn-primary hidden">Generate My Schedule</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Schedule Block Edit & Split Modal -->
+  <div id="block-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="block-modal-title">
+    <div id="block-modal" class="add-modal">
+      <div class="modal-header">
+        <div>
+          <span id="block-modal-meta" class="onb-step-badge">Schedule Block</span>
+          <h3 id="block-modal-title" class="modal-title">Edit or Split Block</h3>
+        </div>
+        <button type="button" id="block-modal-close" class="modal-close-btn" aria-label="Close modal">×</button>
+      </div>
+
+      <div class="modal-tabs" role="tablist" aria-label="Block action">
+        <button type="button" class="modal-tab active" data-block-tab="edit" role="tab" aria-selected="true">Edit Block</button>
+        <button type="button" class="modal-tab" data-block-tab="split" role="tab" aria-selected="false">Split into Periods</button>
+      </div>
+
+      <div id="block-modal-error" class="modal-error hidden" role="alert"></div>
+
+      <!-- Mode 1: Edit Block -->
+      <form id="form-edit-block" class="modal-form" data-block-panel="edit" novalidate>
+        <div class="form-field">
+          <label for="edit-block-title" class="form-label">Block Title</label>
+          <input type="text" id="edit-block-title" class="frost-input" maxlength="80" required />
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="edit-block-start" class="form-label">Start Time</label>
+            <input type="time" id="edit-block-start" class="frost-input" required />
+          </div>
+          <div class="form-field">
+            <label for="edit-block-end" class="form-label">End Time</label>
+            <input type="time" id="edit-block-end" class="frost-input" required />
+          </div>
+        </div>
+
+        <div class="modal-footer block-modal-footer">
+          <button type="button" id="delete-block-btn" class="ghost-btn danger-ghost-btn">Delete Block</button>
+          <div class="onb-footer-right">
+            <button type="button" id="edit-block-cancel" class="ghost-btn">Cancel</button>
+            <button type="submit" class="planner-btn planner-btn-primary">Save Changes</button>
+          </div>
+        </div>
+      </form>
+
+      <!-- Mode 2: Split into Periods / Lectures -->
+      <form id="form-split-block" class="modal-form hidden" data-block-panel="split" novalidate>
+        <div class="split-periods-header">
+          <span class="form-label">Periods / Lectures</span>
+          <button type="button" id="add-split-period-btn" class="ghost-btn split-add-btn">+ Add Period</button>
+        </div>
+
+        <div id="split-periods-list" class="split-periods-list"></div>
+
+        <div class="form-field">
+          <span class="form-label">Apply Scope</span>
+          <div class="focus-mode-grid split-scope-grid">
+            <label class="focus-option">
+              <input type="radio" name="split-scope" value="this-day" checked />
+              <span>This day only</span>
+            </label>
+            <label class="focus-option">
+              <input type="radio" name="split-scope" value="all-weeks" />
+              <span>Every week (all matching weekdays)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="split-block-cancel" class="ghost-btn">Cancel</button>
+          <button type="submit" class="planner-btn planner-btn-primary">Replace with Periods</button>
+        </div>
+      </form>
     </div>
   </div>
 
