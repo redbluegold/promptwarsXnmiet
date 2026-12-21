@@ -112,14 +112,37 @@ CREATE TABLE IF NOT EXISTS telegram_chat_history (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS study_attendance (
+    id BIGSERIAL PRIMARY KEY,
+    link_code TEXT,
+    subject TEXT NOT NULL,
+    attended INT DEFAULT 0,
+    total INT DEFAULT 0,
+    percentage REAL,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS link_code TEXT;
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS item_type TEXT DEFAULT 'task';
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS start_time TEXT;
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS end_time TEXT;
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS has_explicit_time BOOLEAN DEFAULT FALSE;
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS cancelled BOOLEAN DEFAULT FALSE;
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS conflict_acknowledged BOOLEAN DEFAULT FALSE;
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS has_conflict BOOLEAN DEFAULT FALSE;
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS conflict_summary TEXT;
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS venue TEXT;
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS source_type TEXT DEFAULT 'manual';
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS registration_url TEXT;
+
 ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS link_code TEXT;
 ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS excluded_dates JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS conflict_acknowledged BOOLEAN DEFAULT FALSE;
+ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS has_conflict BOOLEAN DEFAULT FALSE;
+ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS conflict_summary TEXT;
+ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS venue TEXT;
+ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS source_type TEXT DEFAULT 'manual';
+ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS registration_url TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_study_topics_subject_id ON study_topics(subject_id);
 CREATE INDEX IF NOT EXISTS idx_study_deadlines_due_date ON study_deadlines(due_date);
@@ -574,7 +597,8 @@ def get_state(code: str = "") -> dict[str, Any]:
         deadlines = conn.execute(
             "SELECT id, title, subject_id, due_date::text AS due_date, time_label, type, weight, completed, "
             "COALESCE(item_type, 'task') AS item_type, start_time, end_time, COALESCE(has_explicit_time, FALSE) AS has_explicit_time, "
-            "COALESCE(cancelled, FALSE) AS cancelled "
+            "COALESCE(cancelled, FALSE) AS cancelled, COALESCE(conflict_acknowledged, FALSE) AS conflict_acknowledged, "
+            "COALESCE(has_conflict, FALSE) AS has_conflict, conflict_summary, venue, COALESCE(source_type, 'manual') AS source_type, registration_url "
             "FROM study_deadlines WHERE link_code = %s ORDER BY due_date ASC",
             (clean_code,),
         ).fetchall()
@@ -582,8 +606,16 @@ def get_state(code: str = "") -> dict[str, Any]:
             "SELECT * FROM study_schedule_items WHERE link_code = %s",
             (clean_code,),
         ).fetchall()
+        attendance = conn.execute(
+            "SELECT subject, attended, total, percentage FROM study_attendance WHERE link_code = %s ORDER BY subject ASC",
+            (clean_code,),
+        ).fetchall()
         pref_rows = conn.execute("SELECT key, value FROM study_preferences").fetchall()
 
+    pending_conflicts = [
+        d for d in deadlines
+        if d.get("has_conflict") and not d.get("conflict_acknowledged") and not d.get("cancelled")
+    ]
     preferences = {row["key"]: row["value"] for row in pref_rows}
     return {
         "linked": linked,
@@ -592,6 +624,8 @@ def get_state(code: str = "") -> dict[str, Any]:
         "deadlines": deadlines,
         "schedule_items": schedule_items,
         "scheduleItems": schedule_items,
+        "attendance": attendance,
+        "pending_conflicts": pending_conflicts,
         "preferences": preferences,
     }
 
@@ -650,12 +684,14 @@ def reset_all_data(payload: dict[str, Any] | None = Body(default=None)) -> dict[
                 (clean_code,),
             )
             conn.execute("DELETE FROM user_context_snapshots WHERE link_code = %s", (clean_code,))
+            conn.execute("DELETE FROM study_attendance WHERE link_code = %s", (clean_code,))
             conn.execute("DELETE FROM study_deadlines WHERE link_code = %s", (clean_code,))
             conn.execute("DELETE FROM study_schedule_items WHERE link_code = %s", (clean_code,))
             conn.execute("DELETE FROM telegram_links WHERE link_code = %s", (clean_code,))
         else:
             conn.execute("DELETE FROM telegram_chat_history")
             conn.execute("DELETE FROM user_context_snapshots")
+            conn.execute("DELETE FROM study_attendance")
             conn.execute("DELETE FROM study_deadlines")
             conn.execute("DELETE FROM study_schedule_items")
             conn.execute("DELETE FROM study_topics")
@@ -2212,4 +2248,515 @@ async def parse_timetable(
         "items": imported_items,
         "schedule_items": imported_items,
         "exams": imported_exams,
+    }
+
+
+def _hhmm_to_mins(hhmm: str | None) -> int | None:
+    """Convert HH:MM 24-hour string into minutes from midnight."""
+    if not hhmm:
+        return None
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(hhmm).strip())
+    if not m:
+        return None
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def _parse_time_range_mins(range_str: str | None) -> tuple[int | None, int | None]:
+    """Parse '09:00–10:00' or '09:00-10:00' into (start_mins, end_mins)."""
+    if not range_str:
+        return None, None
+    parts = re.split(r"[–-]", str(range_str).replace(" ", ""))
+    s_m = _hhmm_to_mins(parts[0]) if parts else None
+    e_m = _hhmm_to_mins(parts[1]) if len(parts) > 1 else None
+    if s_m is not None and e_m is None:
+        e_m = min(23 * 60 + 59, s_m + 60)
+    return s_m, e_m
+
+
+def find_conflicts(
+    new_items: list[dict[str, Any]],
+    existing_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Detect hard and soft time overlaps between timed items on the same calendar date."""
+    conflicts: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for a in new_items:
+        if a.get("cancelled"):
+            continue
+        a_date = str(a.get("date") or a.get("due_date") or "").strip()
+        a_start = _hhmm_to_mins(a.get("start_time"))
+        a_end = _hhmm_to_mins(a.get("end_time"))
+        if not a_date or a_start is None:
+            continue
+        if a_end is None or a_end <= a_start:
+            a_end = min(23 * 60 + 59, a_start + 60)
+
+        a_id = str(a.get("id") or a.get("title") or "")
+        a_ack = bool(a.get("conflict_acknowledged"))
+
+        for b in existing_items:
+            if b.get("cancelled"):
+                continue
+            b_id = str(b.get("id") or b.get("title") or "")
+            if a_id == b_id:
+                continue
+            b_date = str(b.get("date") or b.get("due_date") or "").strip()
+            if b_date != a_date:
+                continue
+            b_start = _hhmm_to_mins(b.get("start_time"))
+            b_end = _hhmm_to_mins(b.get("end_time"))
+            if b_start is None:
+                b_start, b_end = _parse_time_range_mins(b.get("time_label"))
+            if b_start is None:
+                continue
+            if b_end is None or b_end <= b_start:
+                b_end = min(23 * 60 + 59, b_start + 60)
+
+            b_ack = bool(b.get("conflict_acknowledged"))
+            if a_ack and b_ack:
+                continue
+
+            if a_start < b_end and b_start < a_end:
+                pair = tuple(sorted((a_id, b_id)))
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                b_title_low = str(b.get("title") or "").strip().lower()
+                is_soft = b_title_low in {"college time", "self-study window"}
+                conflicts.append(
+                    {
+                        "kind": "soft" if is_soft else "hard",
+                        "date": a_date,
+                        "new_id": a_id,
+                        "new_title": a.get("title"),
+                        "new_time": f"{a.get('start_time')}–{a.get('end_time') or ''}".strip("–"),
+                        "conflict_id": b_id,
+                        "conflict_title": b.get("title"),
+                        "conflict_time": b.get("time_label") or f"{b.get('start_time')}–{b.get('end_time') or ''}".strip("–"),
+                        "summary": f"Overlaps {b.get('title')} ({b.get('time_label') or ''})".strip(),
+                    }
+                )
+    return conflicts
+
+
+OMNI_PARSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "detected_types": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["timetable", "attendance", "scores", "event", "task"]},
+        },
+        "timetable": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "day": {"type": "string"},
+                    "start_time": {"type": "string"},
+                    "end_time": {"type": "string"},
+                    "title": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "room": {"type": ["string", "null"]},
+                    "category": {"type": "string"},
+                },
+                "required": ["day", "start_time", "end_time", "title", "subject", "room", "category"],
+            },
+        },
+        "attendance": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "subject": {"type": "string"},
+                    "attended": {"type": "integer"},
+                    "total": {"type": "integer"},
+                    "percentage": {"type": "number"},
+                },
+                "required": ["subject", "attended", "total", "percentage"],
+            },
+        },
+        "scores": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "subject": {"type": "string"},
+                    "topic": {"type": "string"},
+                    "score": {"type": "number"},
+                    "max_score": {"type": "number"},
+                    "percentage": {"type": "number"},
+                },
+                "required": ["subject", "topic", "score", "max_score", "percentage"],
+            },
+        },
+        "events": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "title": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "category": {"type": "string", "enum": ["CLUB", "EVENT", "EXAM"]},
+                    "date": {"type": "string"},
+                    "start_time": {"type": ["string", "null"]},
+                    "end_time": {"type": ["string", "null"]},
+                    "has_explicit_time": {"type": "boolean"},
+                    "venue": {"type": ["string", "null"]},
+                    "organizer": {"type": ["string", "null"]},
+                    "registration_url": {"type": ["string", "null"]},
+                    "notes": {"type": ["string", "null"]},
+                },
+                "required": [
+                    "title", "subject", "category", "date", "start_time", "end_time",
+                    "has_explicit_time", "venue", "organizer", "registration_url", "notes",
+                ],
+            },
+        },
+        "tasks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "title": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "due_date": {"type": "string"},
+                    "start_time": {"type": ["string", "null"]},
+                    "end_time": {"type": ["string", "null"]},
+                },
+                "required": ["title", "subject", "due_date", "start_time", "end_time"],
+            },
+        },
+        "summary": {"type": "string"},
+    },
+    "required": ["detected_types", "timetable", "attendance", "scores", "events", "tasks", "summary"],
+}
+
+
+@app.post("/api/acknowledge-conflict")
+def acknowledge_conflict(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Mark one or more StudyOS items as conflict_acknowledged=TRUE."""
+    clean_code = str(payload.get("code") or payload.get("link_code") or "").strip().upper()
+    ids = payload.get("ids") if isinstance(payload.get("ids"), list) else []
+    single_id = payload.get("id")
+    if single_id:
+        ids = [*ids, single_id]
+    clean_ids = [str(i).strip() for i in ids if str(i).strip()]
+    if not clean_ids:
+        return {"status": "ok", "updated": 0}
+
+    db = get_pool()
+    updated = 0
+    with db.connection() as conn:
+        for item_id in clean_ids:
+            if clean_code:
+                r1 = conn.execute(
+                    "UPDATE study_deadlines SET conflict_acknowledged = TRUE WHERE id = %s AND link_code = %s",
+                    (item_id, clean_code),
+                )
+                r2 = conn.execute(
+                    "UPDATE study_schedule_items SET conflict_acknowledged = TRUE WHERE id = %s AND link_code = %s",
+                    (item_id, clean_code),
+                )
+            else:
+                r1 = conn.execute(
+                    "UPDATE study_deadlines SET conflict_acknowledged = TRUE WHERE id = %s",
+                    (item_id,),
+                )
+                r2 = conn.execute(
+                    "UPDATE study_schedule_items SET conflict_acknowledged = TRUE WHERE id = %s",
+                    (item_id,),
+                )
+            updated += (r1.rowcount or 0) + (r2.rowcount or 0)
+        conn.commit()
+    return {"status": "acknowledged", "updated": updated}
+
+
+@app.post("/api/omni-parse")
+async def omni_parse(
+    request: Request,
+    file: UploadFile | None = File(default=None),
+) -> dict[str, Any]:
+    """Universal Omni-Parser for college portals, attendance, scores, posters, PDFs, and notices."""
+    today_ist = datetime.now(IST).date()
+    content_type_header = (request.headers.get("content-type") or "").lower()
+
+    file_bytes: bytes | None = None
+    mime_type: str | None = None
+    link_code = ""
+    source_url = ""
+    raw_text = ""
+    html_tables = ""
+
+    if "application/json" in content_type_header:
+        body = await request.json()
+        body = body if isinstance(body, dict) else {}
+        link_code = str(body.get("link_code") or body.get("code") or "").strip().upper()
+        source_url = str(body.get("source_url") or "").strip()
+        raw_text = str(body.get("text") or "").strip()
+        html_tables = str(body.get("html_tables") or "").strip()
+        img_b64 = str(body.get("image_base64") or "").strip()
+        if img_b64:
+            if "," in img_b64 and img_b64.startswith("data:"):
+                header_part, img_b64 = img_b64.split(",", 1)
+                mime_type = header_part.split(";")[0].replace("data:", "").strip() or "image/jpeg"
+            else:
+                mime_type = str(body.get("mime_type") or "image/jpeg").strip().lower()
+            try:
+                file_bytes = base64.b64decode(img_b64)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid base64 image payload.") from exc
+    else:
+        form = await request.form()
+        link_code = str(form.get("link_code") or form.get("code") or "").strip().upper()
+        source_url = str(form.get("source_url") or "").strip()
+        raw_text = str(form.get("text") or "").strip()
+        upload_obj = file if file is not None else form.get("file")
+        if upload_obj is not None and hasattr(upload_obj, "read"):
+            file_bytes = await upload_obj.read(MAX_UPLOAD_BYTES + 1)
+            if len(file_bytes) > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded file exceeds 10 MB limit.")
+            mime_type = (getattr(upload_obj, "content_type", None) or "").strip().lower()
+            if not mime_type or mime_type == "application/octet-stream":
+                fname = (getattr(upload_obj, "filename", None) or "").lower()
+                if fname.endswith(".pdf"):
+                    mime_type = "application/pdf"
+                elif fname.endswith(".png"):
+                    mime_type = "image/png"
+                elif fname.endswith(".webp"):
+                    mime_type = "image/webp"
+                else:
+                    mime_type = "image/jpeg"
+
+    if file_bytes and mime_type == "application/pdf":
+        pdf_text = extract_pdf_text(file_bytes)
+        if len(pdf_text.strip()) >= 30:
+            raw_text = f"{raw_text}\n\n{pdf_text}".strip() if raw_text else pdf_text
+            file_bytes = None
+            mime_type = None
+
+    if not file_bytes and not raw_text and not html_tables:
+        raise HTTPException(status_code=400, detail="No text, HTML tables, image, or PDF provided.")
+
+    prompt = (
+        f"Today's date in IST is {today_ist.isoformat()} ({today_ist.strftime('%A')}). "
+        "You are StudyOS Omni-Parser. Auto-detect ALL applicable data types from this college portal, notice, PDF, or workshop/hackathon poster "
+        "and return ONLY a valid JSON object matching the schema:\n"
+        '{"detected_types": ["timetable"|"attendance"|"scores"|"event"|"task"], '
+        '"timetable": [{"day": "Monday", "start_time": "09:00", "end_time": "10:00", "title": "...", "subject": "...", "room": null, "category": "lecture"}], '
+        '"attendance": [{"subject": "...", "attended": 18, "total": 20, "percentage": 90.0}], '
+        '"scores": [{"subject": "...", "topic": "...", "score": 18, "max_score": 25, "percentage": 72}], '
+        '"events": [{"title": "...", "subject": "...", "category": "CLUB"|"EVENT"|"EXAM", "date": "YYYY-MM-DD", "start_time": "10:00", "end_time": "12:00", "has_explicit_time": true, "venue": null, "organizer": null, "registration_url": null, "notes": null}], '
+        '"tasks": [{"title": "...", "subject": "...", "due_date": "YYYY-MM-DD", "start_time": null, "end_time": null}], '
+        '"summary": "concise 1-line summary"}.\n'
+        "Anchor yearless poster dates (like '24 Jan' or 'This Saturday') to today's IST date. Use [] for empty categories."
+    )
+    if source_url:
+        prompt += f"\nSOURCE URL: {source_url}"
+    if html_tables:
+        prompt += f"\n\nHTML TABLES:\n{html_tables[:8000]}"
+    if raw_text:
+        prompt += f"\n\nPAGE / POSTER TEXT:\n{raw_text[:12000]}"
+
+    try:
+        parsed, provider_used = call_ai_json(
+            prompt,
+            file_bytes=file_bytes,
+            mime_type=mime_type,
+            response_schema=OMNI_PARSE_SCHEMA if not file_bytes else None,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Omni-Parse AI failed ({exc})") from exc
+
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=502, detail="Unexpected Omni-Parse AI output.")
+
+    detected_types = parsed.get("detected_types") if isinstance(parsed.get("detected_types"), list) else []
+    timetable = parsed.get("timetable") if isinstance(parsed.get("timetable"), list) else []
+    attendance = parsed.get("attendance") if isinstance(parsed.get("attendance"), list) else []
+    scores = parsed.get("scores") if isinstance(parsed.get("scores"), list) else []
+    events = parsed.get("events") if isinstance(parsed.get("events"), list) else []
+    tasks = parsed.get("tasks") if isinstance(parsed.get("tasks"), list) else []
+    summary = str(parsed.get("summary") or "Scanned content").strip()
+
+    normalized_events: list[dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        ev_title = str(ev.get("title") or "").strip()[:120]
+        ev_date = _normalize_due_date(str(ev.get("date") or ev.get("due_date") or ""), today_ist)
+        if not ev_title or not ev_date:
+            continue
+        raw_s = ev.get("start_time")
+        raw_e = ev.get("end_time")
+        s_t = str(raw_s).strip() if isinstance(raw_s, str) and re.fullmatch(r"\d{2}:\d{2}", raw_s.strip()) else None
+        e_t = str(raw_e).strip() if isinstance(raw_e, str) and re.fullmatch(r"\d{2}:\d{2}", raw_e.strip()) else None
+        has_time = bool(ev.get("has_explicit_time") and s_t)
+        if has_time and not e_t:
+            e_t = _add_one_hour_24h(s_t)
+        normalized_events.append(
+            {
+                "id": f"dl_ext_{uuid4().hex[:8]}",
+                "title": ev_title,
+                "subject": str(ev.get("subject") or "").strip(),
+                "category": str(ev.get("category") or "EVENT").upper(),
+                "date": ev_date,
+                "due_date": ev_date,
+                "start_time": s_t if has_time else None,
+                "end_time": e_t if has_time else None,
+                "has_explicit_time": has_time,
+                "time_label": f"{s_t}–{e_t}" if (has_time and s_t and e_t) else "During College",
+                "venue": ev.get("venue"),
+                "organizer": ev.get("organizer"),
+                "registration_url": ev.get("registration_url") or source_url or None,
+                "notes": ev.get("notes"),
+                "item_type": "event",
+                "source_type": "extension",
+            }
+        )
+
+    conflicts: list[dict[str, Any]] = []
+    if link_code and pool is not None:
+        with pool.connection() as conn:
+            linked = conn.execute(
+                "SELECT 1 FROM telegram_links WHERE link_code = %s LIMIT 1",
+                (link_code,),
+            ).fetchone()
+            if linked:
+                # Build existing items for conflict check
+                existing_items: list[dict[str, Any]] = []
+                dl_rows = conn.execute(
+                    "SELECT id, title, due_date::text AS due_date, start_time, end_time, time_label, "
+                    "COALESCE(cancelled, FALSE) AS cancelled, COALESCE(conflict_acknowledged, FALSE) AS conflict_acknowledged "
+                    "FROM study_deadlines WHERE link_code = %s",
+                    (link_code,),
+                ).fetchall()
+                existing_items.extend(dl_rows)
+
+                snap = conn.execute(
+                    "SELECT weekly_timetable FROM user_context_snapshots WHERE link_code = %s LIMIT 1",
+                    (link_code,),
+                ).fetchone()
+                wt = (snap or {}).get("weekly_timetable") or []
+                for ev in normalized_events:
+                    ev_dt = date.fromisoformat(ev["date"])
+                    wk = ev_dt.strftime("%a").lower()[:3]
+                    for w_item in wt:
+                        if isinstance(w_item, dict) and str(w_item.get("day") or "").lower()[:3] == wk:
+                            existing_items.append(
+                                {
+                                    "id": w_item.get("id") or f"wt_{w_item.get('title')}",
+                                    "title": w_item.get("title"),
+                                    "due_date": ev["date"],
+                                    "start_time": w_item.get("start_time"),
+                                    "end_time": w_item.get("end_time"),
+                                    "time_label": f"{w_item.get('start_time')}–{w_item.get('end_time')}",
+                                }
+                            )
+
+                conflicts = find_conflicts(normalized_events, existing_items)
+                conflict_by_new: dict[str, list[str]] = {}
+                for c in conflicts:
+                    conflict_by_new.setdefault(c["new_id"], []).append(c["summary"])
+
+                for ev in normalized_events:
+                    c_summaries = conflict_by_new.get(ev["id"], [])
+                    has_c = bool(c_summaries)
+                    ev["has_conflict"] = has_c
+                    ev["conflict_acknowledged"] = False
+                    ev["conflict_summary"] = "; ".join(c_summaries) if has_c else None
+                    conn.execute(
+                        """
+                        INSERT INTO study_deadlines (
+                            id, title, subject_id, due_date, time_label, type, weight, completed, link_code,
+                            item_type, start_time, end_time, has_explicit_time,
+                            has_conflict, conflict_acknowledged, conflict_summary, venue, source_type, registration_url
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            ev["id"],
+                            ev["title"],
+                            None,
+                            ev["date"],
+                            ev["time_label"],
+                            ev["category"],
+                            ev["subject"] or "Extension",
+                            False,
+                            link_code,
+                            "event",
+                            ev["start_time"],
+                            ev["end_time"],
+                            ev["has_explicit_time"],
+                            has_c,
+                            False,
+                            ev["conflict_summary"],
+                            ev["venue"],
+                            "extension",
+                            ev["registration_url"],
+                        ),
+                    )
+
+                for att in attendance:
+                    if not isinstance(att, dict):
+                        continue
+                    subj_name = str(att.get("subject") or "").strip()
+                    if not subj_name:
+                        continue
+                    attended_val = int(att.get("attended") or 0)
+                    total_val = int(att.get("total") or 0)
+                    pct_val = float(att.get("percentage") or (round(attended_val * 100.0 / total_val, 1) if total_val > 0 else 0.0))
+                    conn.execute("DELETE FROM study_attendance WHERE link_code = %s AND LOWER(subject) = LOWER(%s)", (link_code, subj_name))
+                    conn.execute(
+                        "INSERT INTO study_attendance (link_code, subject, attended, total, percentage) VALUES (%s, %s, %s, %s, %s)",
+                        (link_code, subj_name, attended_val, total_val, pct_val),
+                    )
+
+                for t_item in tasks:
+                    if not isinstance(t_item, dict):
+                        continue
+                    t_title = str(t_item.get("title") or "").strip()[:120]
+                    t_due = _normalize_due_date(str(t_item.get("due_date") or ""), today_ist)
+                    if not t_title or not t_due:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT INTO study_deadlines (
+                            id, title, subject_id, due_date, time_label, type, weight, completed, link_code,
+                            item_type, source_type
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            f"dl_ext_{uuid4().hex[:8]}",
+                            t_title,
+                            None,
+                            t_due,
+                            "11:59 PM",
+                            "Task",
+                            str(t_item.get("subject") or "Extension"),
+                            False,
+                            link_code,
+                            "task",
+                            "extension",
+                        ),
+                    )
+                conn.commit()
+
+    return {
+        "detected_types": detected_types,
+        "timetable": timetable,
+        "attendance": attendance,
+        "scores": scores,
+        "events": normalized_events,
+        "tasks": tasks,
+        "conflicts": conflicts,
+        "provider": provider_used,
+        "summary": summary,
     }

@@ -13,6 +13,7 @@ import api.index as app_module
 class _FakeResult:
     def __init__(self, rows: list[dict[str, Any]] | None = None):
         self._rows = rows or []
+        self.rowcount = len(self._rows)
 
     def fetchall(self) -> list[dict[str, Any]]:
         return list(self._rows)
@@ -32,6 +33,19 @@ class _FakeConn:
         if q == "SELECT 1":
             return _FakeResult([{"?column?": 1}])
 
+        if q.startswith("DELETE FROM STUDY_ATTENDANCE"):
+            if params and "LOWER(SUBJECT)" in q:
+                code, subj = str(params[0]), str(params[1]).lower()
+                self.store["attendance"] = [
+                    a for a in self.store["attendance"]
+                    if not (a.get("link_code") == code and a.get("subject", "").lower() == subj)
+                ]
+            elif params:
+                code = str(params[0])
+                self.store["attendance"] = [a for a in self.store["attendance"] if a.get("link_code") != code]
+            else:
+                self.store["attendance"].clear()
+            return _FakeResult()
         if q.startswith("DELETE FROM TELEGRAM_CHAT_HISTORY"):
             self.store["chat_history"].clear()
             return _FakeResult()
@@ -100,6 +114,12 @@ class _FakeConn:
                 ]
                 return _FakeResult(matches[:1])
             return _FakeResult(self.store["topics"])
+
+        if "FROM STUDY_ATTENDANCE" in q and q.startswith("SELECT"):
+            if params:
+                code = str(params[0])
+                return _FakeResult([a for a in self.store["attendance"] if a.get("link_code") == code])
+            return _FakeResult(self.store["attendance"])
 
         if "FROM USER_CONTEXT_SNAPSHOTS" in q and q.startswith("SELECT"):
             if params:
@@ -182,6 +202,12 @@ class _FakeConn:
             self.store["topics"].append(row)
             return _FakeResult([row])
 
+        if q.startswith("INSERT INTO STUDY_ATTENDANCE"):
+            code, subj, att, tot, pct = params[:5]
+            row = {"link_code": code, "subject": subj, "attended": att, "total": tot, "percentage": pct}
+            self.store["attendance"].append(row)
+            return _FakeResult([row])
+
         if q.startswith("INSERT INTO USER_CONTEXT_SNAPSHOTS"):
             code, ch, wt, subj = params[:4]
             self.store["snapshots"] = [s for s in self.store["snapshots"] if s.get("link_code") != code]
@@ -201,6 +227,12 @@ class _FakeConn:
             return _FakeResult([row])
 
         if q.startswith("UPDATE STUDY_DEADLINES"):
+            if "CONFLICT_ACKNOWLEDGED = TRUE" in q:
+                did = str(params[0])
+                matched = [d for d in self.store["deadlines"] if d["id"] == did]
+                for d in matched:
+                    d["conflict_acknowledged"] = True
+                return _FakeResult(matched)
             if "SET START_TIME =" in q and len(params) == 5:
                 st, et, tl, did, code = params[0], params[1], params[2], params[3], params[4]
                 for d in self.store["deadlines"]:
@@ -273,6 +305,7 @@ class _FakePool:
             "telegram_links": [],
             "snapshots": [],
             "chat_history": [],
+            "attendance": [],
         }
 
     @contextmanager
@@ -593,3 +626,70 @@ def test_sync_context_and_callback_query(monkeypatch):
     assert fake_pool.store["deadlines"][0]["start_time"] == "11:00"
     assert fake_pool.store["deadlines"][0]["end_time"] == "12:00"
     assert fake_pool.store["deadlines"][0]["has_explicit_time"] is True
+
+
+def test_omni_parse_conflicts_and_acknowledge(monkeypatch):
+    fake_pool = _FakePool()
+    monkeypatch.setattr(app_module, "pool", fake_pool)
+    monkeypatch.setattr(app_module, "send_telegram_reply", lambda *_args, **_kwargs: None)
+
+    client.post("/api/telegram", json={"message": {"chat": {"id": 777}, "text": "/connect STUDY-OMNI"}})
+    client.post(
+        "/api/sync-context",
+        json={
+            "code": "STUDY-OMNI",
+            "college_hours": {"start": "09:00", "end": "16:00"},
+            "weekly_timetable": [
+                {"id": "cls_1", "day": "thu", "start_time": "10:00", "end_time": "11:00", "title": "Maths Lecture", "category": "lecture"}
+            ],
+            "subjects": ["Maths"],
+        },
+    )
+
+    monkeypatch.setattr(
+        app_module,
+        "call_ai_json",
+        lambda *_args, **_kwargs: (
+            {
+                "detected_types": ["event", "attendance"],
+                "timetable": [],
+                "attendance": [{"subject": "Maths", "attended": 18, "total": 20, "percentage": 90.0}],
+                "scores": [],
+                "events": [
+                    {
+                        "title": "AI Workshop",
+                        "subject": "AI Club",
+                        "category": "CLUB",
+                        "date": "2026-12-24",
+                        "start_time": "10:00",
+                        "end_time": "12:00",
+                        "has_explicit_time": True,
+                        "venue": "Auditorium",
+                        "organizer": "AI Club",
+                        "registration_url": None,
+                        "notes": None,
+                    }
+                ],
+                "tasks": [],
+                "summary": "AI Workshop & Maths Attendance",
+            },
+            "Groq",
+        ),
+    )
+
+    res = client.post(
+        "/api/omni-parse",
+        json={"text": "AI Workshop Dec 24 10-12", "link_code": "STUDY-OMNI"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["conflicts"]) == 1
+    assert body["conflicts"][0]["kind"] == "hard"
+    assert len(fake_pool.store["attendance"]) == 1
+
+    state = client.get("/api/state?code=STUDY-OMNI").json()
+    assert len(state["attendance"]) == 1
+
+    ev_id = body["events"][0]["id"]
+    ack = client.post("/api/acknowledge-conflict", json={"code": "STUDY-OMNI", "ids": [ev_id]})
+    assert ack.status_code == 200

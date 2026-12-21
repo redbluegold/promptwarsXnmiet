@@ -150,6 +150,17 @@
 
         <button
           type="button"
+          id="conflicts-pill-btn"
+          class="conflicts-pill-btn hidden"
+          aria-haspopup="dialog"
+          title="Review unresolved schedule conflicts"
+        >
+          <span class="conflict-pulse-dot" aria-hidden="true"></span>
+          <span id="conflicts-pill-label">1 Conflict</span>
+        </button>
+
+        <button
+          type="button"
           id="connect-telegram-btn"
           class="connect-telegram-btn"
           aria-haspopup="dialog"
@@ -331,7 +342,7 @@
             </button>
           </div>
 
-          <div id="weekly-grid" class="weekly-grid"></div>
+          <div id="weekly-grid" class="weekly-grid-shell"></div>
         </div>
 
         <!-- Monthly View -->
@@ -349,6 +360,17 @@
             </div>
           </div>
           <div id="monthly-grid" class="monthly-grid"></div>
+        </div>
+        <!-- Attendance Summary Card -->
+        <div id="attendance-summary-card" class="attendance-summary-card hidden">
+          <div class="att-card-head">
+            <span class="att-card-title">
+              <span class="status-dot dot-green" aria-hidden="true"></span>
+              Attendance Tracker (75% Target)
+            </span>
+            <span id="att-card-meta" class="att-card-meta"></span>
+          </div>
+          <div id="att-card-list" class="att-card-list"></div>
         </div>
       </div>
     </section>
@@ -1030,6 +1052,51 @@
         </div>
 
         <div id="tt-modal-status" class="tg-polling-status hidden" role="status"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Autonomous Conflict Detection & Rescheduling Modal -->
+  <div id="conflict-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="conflict-modal-title">
+    <div id="conflict-modal" class="add-modal">
+      <div class="modal-header">
+        <div>
+          <span id="conflict-step-badge" class="onb-step-badge conflict-badge">Conflict 1 of 1</span>
+          <h3 id="conflict-modal-title" class="modal-title">Schedule Conflict Detected</h3>
+        </div>
+        <button type="button" id="conflict-modal-close" class="modal-close-btn" aria-label="Close modal">×</button>
+      </div>
+
+      <div class="tg-modal-body">
+        <div id="conflict-comparison-box" class="conflict-comparison-box"></div>
+
+        <p class="tg-modal-desc">
+          Is this overlap alright, or would you like to reschedule something?
+        </p>
+
+        <div id="conflict-suggestions-wrap" class="conflict-suggestions-wrap hidden">
+          <div class="tg-method-title">Auto-Suggested Free Slots</div>
+          <div id="conflict-suggestions-list" class="conflict-suggestions-list"></div>
+        </div>
+
+        <div class="conflict-actions-grid">
+          <button type="button" id="conflict-keep-btn" class="planner-btn planner-btn-primary">
+            Keep Overlap (It's Fine)
+          </button>
+          <button type="button" id="conflict-autosuggest-btn" class="planner-btn">
+            Auto-Suggest Free Slots
+          </button>
+          <button type="button" id="conflict-cancel-class-btn" class="ghost-btn danger-ghost-btn hidden">
+            Cancel This Class Only
+          </button>
+          <button type="button" id="conflict-custom-edit-btn" class="ghost-btn">
+            Custom Edit
+          </button>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="conflict-review-later-btn" class="ghost-btn">Review Later</button>
+        </div>
       </div>
     </div>
   </div>

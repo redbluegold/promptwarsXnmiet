@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StudyOS Sync</title>
+  <title>StudyOS Omni-Sync</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -11,24 +11,55 @@
     <header class="popup-header">
       <div class="brand">
         <span class="brand-dot" aria-hidden="true"></span>
-        <h1>StudyOS Sync</h1>
+        <h1>StudyOS Omni-Sync</h1>
       </div>
       <span class="badge">MV3</span>
     </header>
 
-    <main class="popup-card">
-      <p class="card-desc">
-        Extracts Subject, Topic, and Mastery % rows from any marks table on the active tab.
-      </p>
+    <section class="popup-card link-card">
+      <label for="link-code-input" class="field-label">Pairing Code (from Connect Telegram)</label>
+      <div class="link-row">
+        <input
+          type="text"
+          id="link-code-input"
+          class="code-input"
+          placeholder="STUDY-XXXX"
+          maxlength="32"
+        />
+        <button type="button" id="save-code-btn" class="mini-btn">Save</button>
+      </div>
+    </section>
 
-      <button type="button" id="sync-btn" class="sync-btn">
-        Sync Scores from Page
+    <main class="popup-card">
+      <button type="button" id="scan-page-btn" class="sync-btn">
+        1. Scan Current Page
+      </button>
+
+      <button type="button" id="scan-screenshot-btn" class="secondary-btn">
+        2. Scan Poster / Screenshot (Visible Tab)
+      </button>
+
+      <div id="drop-zone" class="drop-zone" tabindex="0">
+        <span>3. Drop Poster / PDF here, or click to upload</span>
+        <input type="file" id="file-input" accept=".pdf,image/*" hidden />
+      </div>
+
+      <textarea
+        id="paste-text"
+        class="paste-area"
+        rows="3"
+        placeholder="Or paste raw notice / schedule text..."
+      ></textarea>
+      <button type="button" id="parse-text-btn" class="secondary-btn">
+        Parse Pasted Text
       </button>
 
       <div id="status-box" class="status-box" role="status" aria-live="polite">
         <span class="status-dot dot-idle" id="status-dot" aria-hidden="true"></span>
-        <span id="status-text">Ready to scan active tab</span>
+        <span id="status-text">Ready to scan</span>
       </div>
+
+      <div id="result-preview" class="result-preview hidden"></div>
     </main>
 
     <footer class="popup-footer">

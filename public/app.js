@@ -81,6 +81,7 @@
       subjects: [],
       topics: [],
       syncedIds: [],
+      syncedAttendance: [],
       telegramLinkCode: "",
       telegramConnected: false,
       preferences: {
@@ -121,6 +122,7 @@
         subjects: Array.isArray(parsed.subjects) ? parsed.subjects : [],
         topics: Array.isArray(parsed.topics) ? parsed.topics : [],
         syncedIds: Array.isArray(parsed.syncedIds) ? parsed.syncedIds : [],
+        syncedAttendance: Array.isArray(parsed.syncedAttendance) ? parsed.syncedAttendance : [],
         telegramLinkCode: typeof parsed.telegramLinkCode === "string" ? parsed.telegramLinkCode : "",
         telegramConnected: parsed.telegramConnected === true,
         preferences: { ...base.preferences, ...(parsed.preferences || {}) }
@@ -323,7 +325,13 @@
       startTime: hasExplicitTime ? rawStart : null,
       endTime: hasExplicitTime ? rawEnd : null,
       hasExplicitTime,
-      badgeLabel: d.badge_label || d.badgeLabel || null
+      badgeLabel: d.badge_label || d.badgeLabel || null,
+      conflictAcknowledged: Boolean(d.conflict_acknowledged ?? d.conflictAcknowledged),
+      hasConflict: Boolean(d.has_conflict ?? d.hasConflict),
+      conflictSummary: d.conflict_summary || d.conflictSummary || null,
+      venue: d.venue || null,
+      sourceType: d.source_type || d.sourceType || "manual",
+      registrationUrl: d.registration_url || d.registrationUrl || null
     };
   }
 
@@ -404,7 +412,9 @@
         title: item.title,
         subjectId: item.subject_id ?? item.subjectId ?? null,
         meta: item.meta || "",
-        badgeLabel: item.badge_label || item.badgeLabel || null
+        badgeLabel: item.badge_label || item.badgeLabel || null,
+        conflictAcknowledged: Boolean(item.conflict_acknowledged ?? item.conflictAcknowledged),
+        hasConflict: Boolean(item.has_conflict ?? item.hasConflict)
       };
     });
 
@@ -1155,13 +1165,16 @@
           isEvent,
           itemType: dl.itemType,
           type: dl.type,
-          badgeLabel: dl.badgeLabel,
-          isUntimedCollegeEvent,
-          effectiveStartMins: effStart,
-          effectiveEndMins: effEnd,
-          isTimedSlot: hasTime
-        });
-      }
+      badgeLabel: dl.badgeLabel,
+      isUntimedCollegeEvent,
+      effectiveStartMins: effStart,
+      effectiveEndMins: effEnd,
+      isTimedSlot: hasTime,
+      conflictAcknowledged: Boolean(dl.conflictAcknowledged),
+      hasConflict: Boolean(dl.hasConflict),
+      conflictSummary: dl.conflictSummary || null
+    });
+  }
 
       items.sort((a, b) => a.effectiveStartMins - b.effectiveStartMins);
 
@@ -1215,12 +1228,170 @@
     }
   }
 
+  function detectConflictsForUser(days) {
+    const conflicts = [];
+    const seenPairs = new Set();
+
+    (days || []).forEach((day) => {
+      if (day.isHoliday) return;
+      const timed = day.items.filter(
+        (it) => !it.isCollegeContainer && !it.isUntimedCollegeEvent && it.isTimedSlot
+      );
+
+      for (let i = 0; i < timed.length; i++) {
+        for (let j = i + 1; j < timed.length; j++) {
+          const a = timed[i];
+          const b = timed[j];
+          if (a.effectiveStartMins < b.effectiveEndMins && b.effectiveStartMins < a.effectiveEndMins) {
+            if (a.conflictAcknowledged && b.conflictAcknowledged) continue;
+            const idA = String(a.id || a.title);
+            const idB = String(b.id || b.title);
+            const pairKey = [day.isoDate, idA, idB].sort().join("|");
+            if (seenPairs.has(pairKey)) continue;
+            seenPairs.add(pairKey);
+
+            const isSoft =
+              String(a.title || "").trim().toLowerCase() === "self-study window" ||
+              String(b.title || "").trim().toLowerCase() === "self-study window";
+
+            conflicts.push({
+              kind: isSoft ? "soft" : "hard",
+              date: day.isoDate,
+              dayKey: day.key,
+              a,
+              b
+            });
+          }
+        }
+      }
+    });
+
+    return conflicts;
+  }
+
+  function updateConflictsHeaderPill(conflicts) {
+    const pillBtn = document.getElementById("conflicts-pill-btn");
+    const labelEl = document.getElementById("conflicts-pill-label");
+    if (!pillBtn || !labelEl) return;
+    const count = conflicts.length;
+    pillBtn.classList.toggle("hidden", count === 0);
+    labelEl.textContent = count === 1 ? "1 Conflict" : `${count} Conflicts`;
+  }
+
+  function renderAttendanceSummary() {
+    const card = document.getElementById("attendance-summary-card");
+    const listEl = document.getElementById("att-card-list");
+    const metaEl = document.getElementById("att-card-meta");
+    if (!card || !listEl) return;
+
+    const map = new Map();
+    const localAtt = (currentUserData.preferences && currentUserData.preferences.attendance) || {};
+    Object.entries(localAtt).forEach(([k, status]) => {
+      const subj = k.split("::")[0];
+      if (!subj) return;
+      if (!map.has(subj)) map.set(subj, { subject: subj, attended: 0, total: 0 });
+      const rec = map.get(subj);
+      if (status === "present") {
+        rec.attended += 1;
+        rec.total += 1;
+      } else if (status === "absent") {
+        rec.total += 1;
+      }
+    });
+
+    (currentUserData.syncedAttendance || []).forEach((row) => {
+      if (!row || !row.subject) return;
+      map.set(row.subject.toLowerCase(), {
+        subject: row.subject,
+        attended: Number(row.attended || 0),
+        total: Number(row.total || 0)
+      });
+    });
+
+    const entries = Array.from(map.values()).filter((e) => e.total > 0);
+    if (entries.length === 0) {
+      card.classList.add("hidden");
+      return;
+    }
+
+    card.classList.remove("hidden");
+    if (metaEl) metaEl.textContent = `${entries.length} subject(s) tracked`;
+
+    listEl.innerHTML = entries
+      .map((e) => {
+        const pct = Math.round((e.attended / e.total) * 100);
+        const isLow = pct < 75;
+        let advice = "On track (75%+)";
+        if (isLow) {
+          const need = Math.max(1, Math.ceil((0.75 * e.total - e.attended) / 0.25));
+          advice = `Need ${need} consecutive class${need === 1 ? "" : "es"} for 75%`;
+        } else {
+          const canMiss = Math.max(0, Math.floor((e.attended - 0.75 * e.total) / 0.75));
+          advice = `Can miss ${canMiss} class${canMiss === 1 ? "" : "es"}`;
+        }
+        return `
+          <div class="att-subject-item">
+            <div class="att-subj-top">
+              <span>${escapeHtml(e.subject)}</span>
+              <span class="att-subj-pct">${e.attended}/${e.total} (${pct}%)</span>
+            </div>
+            <div class="att-subj-bar">
+              <div class="att-subj-fill ${isLow ? "is-low" : ""}" style="width: ${Math.min(100, pct)}%"></div>
+            </div>
+            <div class="att-subj-advice">${escapeHtml(advice)}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function assignSideBySideLayout(timedItems) {
+    const sorted = [...timedItems].sort((a, b) => a.effectiveStartMins - b.effectiveStartMins);
+    const groups = [];
+    let currentGroup = [];
+    let groupEnd = -1;
+
+    sorted.forEach((item) => {
+      if (currentGroup.length === 0 || item.effectiveStartMins < groupEnd) {
+        currentGroup.push(item);
+        groupEnd = Math.max(groupEnd, item.effectiveEndMins);
+      } else {
+        groups.push(currentGroup);
+        currentGroup = [item];
+        groupEnd = item.effectiveEndMins;
+      }
+    });
+    if (currentGroup.length) groups.push(currentGroup);
+
+    groups.forEach((group) => {
+      const colEnds = [];
+      group.forEach((item) => {
+        let placedCol = colEnds.findIndex((endM) => endM <= item.effectiveStartMins);
+        if (placedCol === -1) {
+          placedCol = colEnds.length;
+          colEnds.push(item.effectiveEndMins);
+        } else {
+          colEnds[placedCol] = item.effectiveEndMins;
+        }
+        item._colIndex = placedCol;
+      });
+      const totalCols = Math.max(1, colEnds.length);
+      group.forEach((item) => {
+        item._totalCols = totalCols;
+      });
+    });
+  }
+
   function renderWeeklyGrid() {
     const grid = document.getElementById("weekly-grid");
     if (!grid) return;
 
     const days = buildEnrichedWeeklyDays(currentWeekOffset);
     updateWeekNavHeader(days);
+    renderAttendanceSummary();
+
+    const unresolvedConflicts = detectConflictsForUser(days);
+    updateConflictsHeaderPill(unresolvedConflicts);
 
     const { cramTopicIds, urgentSubjectIds } = cramModeEnabled
       ? getCramTriageContext()
@@ -1228,225 +1399,295 @@
 
     const istNow = getIstNowInfo();
 
-    grid.innerHTML = days
+    // Determine dynamic hour range [minHour, maxHour] (default 07:00 - 23:00)
+    let minHour = 7;
+    let maxHour = 23;
+    days.forEach((day) => {
+      day.items.forEach((item) => {
+        if (item.isTimedSlot || item.isCollegeContainer) {
+          minHour = Math.min(minHour, Math.floor(item.effectiveStartMins / 60));
+          maxHour = Math.max(maxHour, Math.ceil(item.effectiveEndMins / 60));
+        }
+      });
+    });
+    minHour = Math.max(0, minHour);
+    maxHour = Math.min(24, Math.max(minHour + 8, maxHour));
+
+    const PX_PER_HOUR = 60;
+    const totalHeight = (maxHour - minHour) * PX_PER_HOUR;
+    const startOffsetMins = minHour * 60;
+
+    function buildGutterLabelsHtml(showNowTag) {
+      const labels = [];
+      for (let h = minHour; h <= maxHour; h++) {
+        const topPx = (h - minHour) * PX_PER_HOUR;
+        labels.push(
+          `<div class="time-gutter-label" style="top: ${topPx}px;">${String(h).padStart(2, "0")}:00</div>`
+        );
+      }
+      if (showNowTag && istNow.mins >= startOffsetMins && istNow.mins <= maxHour * 60) {
+        const nowTop = istNow.mins - startOffsetMins;
+        labels.push(
+          `<div class="ta-now-gutter-tag" style="top: ${nowTop}px;">${escapeHtml(istNow.label)}</div>`
+        );
+      }
+      return labels.join("");
+    }
+
+    const hasTodayInWeek = days.some((d) => d.isToday);
+
+    const headersHtml = days
       .map((day) => {
-        let visibleItems = day.items.filter((item) => activeCategories.has(item.category));
-
-        if (cramModeEnabled) {
-          visibleItems = visibleItems.filter((item) => {
-            if (item.category === "study") {
-              return item.topicId && cramTopicIds.has(item.topicId);
-            }
-            return true;
-          });
-        }
-
-        let nowLineInserted = false;
-        const cardChunks = [];
-
-        visibleItems.forEach((item) => {
-          if (day.isToday && !nowLineInserted && item.effectiveStartMins > istNow.mins) {
-            cardChunks.push(
-              `<div class="ist-now-line" aria-hidden="true"><span class="ist-now-label">NOW ${escapeHtml(istNow.label)}</span></div>`
-            );
-            nowLineInserted = true;
-          }
-
-          const subj = item.subjectId ? subjectById.get(item.subjectId) : null;
-          const isTask = Boolean(item.isDeadline && item.id);
-          const isEvent = Boolean(item.isEvent && item.id);
-          let codeText = "TASK";
-          if (item.badgeLabel) {
-            codeText = item.badgeLabel;
-          } else if (item.autoPlanned) {
-            codeText = "PRIO";
-          } else if (subj) {
-            codeText = subj.code;
-          } else if (isEvent) {
-            codeText =
-              /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical)\b/i.test(
-                String(item.title || "")
-              )
-                ? "EXAM"
-                : "EVENT";
-          } else if (isTask) {
-            codeText = "DUE";
-          } else if (item.category === "lecture") {
-            codeText = "CLASS";
-          } else if (item.category === "study") {
-            codeText = "STUDY";
-          } else if (item.category === "extracurricular") {
-            codeText = "CLUB";
-          }
-
-          const dotClass = isEvent ? "dot-amber" : getCategoryDotClass(item.category);
-          const isDone = isTask && completedDeadlineIds.has(item.id);
-          const conflictHtml = item.hasConflict ? `<span class="conflict-pill">Conflict</span>` : "";
-
-          let attendanceHtml = "";
-          if (codeText === "CLASS" && !item.isCollegeContainer) {
-            const attStats = getSubjectAttendanceStats(item.title);
-            if (attStats) {
-              attendanceHtml = `<span class="attendance-chip ${attStats.pct < 75 ? "is-low" : ""}">${attStats.pct}%</span>`;
-            }
-          }
-
-          let cramClass = "";
-          if (cramModeEnabled) {
-            const isCramStudy = item.category === "study" && cramTopicIds.has(item.topicId);
-            const isCramDeadline = (isTask || isEvent) && item.daysLeft >= 0 && item.daysLeft <= 3;
-            const isCramLecture = item.category === "lecture" && urgentSubjectIds.has(item.subjectId);
-
-            if (isCramStudy || isCramDeadline) {
-              cramClass = "cram-highlight";
-            } else if (!isCramLecture) {
-              cramClass = "cram-dimmed";
-            }
-          }
-
-          if (isTask) {
-            cardChunks.push(`
-              <div
-                class="schedule-card is-clickable ${isDone ? "deadline-done" : ""} ${cramClass}"
-                draggable="true"
-                data-drag-kind="deadline"
-                data-dl-id="${escapeHtml(item.id)}"
-                data-day-iso="${escapeHtml(day.isoDate)}"
-                data-day-key="${escapeHtml(day.key)}"
-                role="button"
-                tabindex="0"
-              >
-                <div class="sched-top-row">
-                  <span class="sched-time-group">
-                    <span class="status-dot ${dotClass}" aria-hidden="true"></span>
-                    <span class="sched-time">${escapeHtml(item.time)}</span>
-                  </span>
-                  <span class="sched-code-group">
-                    ${conflictHtml}
-                    <span class="sched-code">${escapeHtml(codeText)}</span>
-                    <button
-                      type="button"
-                      class="deadline-delete-btn"
-                      data-deadline-id="${escapeHtml(item.id)}"
-                      aria-label="Delete ${escapeHtml(item.title)}"
-                      title="Delete deadline"
-                    >×</button>
-                  </span>
-                </div>
-                <label class="sched-title-row">
-                  <input
-                    type="checkbox"
-                    class="deadline-check"
-                    data-deadline-id="${escapeHtml(item.id)}"
-                    ${isDone ? "checked" : ""}
-                    aria-label="Mark ${escapeHtml(item.title)} as done"
-                  />
-                  <span class="sched-title deadline-strike">${escapeHtml(item.title)}</span>
-                </label>
-              </div>
-            `);
-            return;
-          }
-
-          if (isEvent) {
-            cardChunks.push(`
-              <div
-                class="schedule-card is-clickable sched-event-card ${item.isUntimedCollegeEvent ? "sched-college-sub" : ""} ${cramClass}"
-                draggable="true"
-                data-drag-kind="deadline"
-                data-dl-id="${escapeHtml(item.id)}"
-                data-day-iso="${escapeHtml(day.isoDate)}"
-                data-day-key="${escapeHtml(day.key)}"
-                role="button"
-                tabindex="0"
-              >
-                <div class="sched-top-row">
-                  <span class="sched-time-group">
-                    <span class="status-dot ${dotClass}" aria-hidden="true"></span>
-                    <span class="sched-time">${escapeHtml(item.time)}</span>
-                  </span>
-                  <span class="sched-code-group">
-                    ${conflictHtml}
-                    <span class="sched-code">${escapeHtml(codeText)}</span>
-                    <button
-                      type="button"
-                      class="deadline-delete-btn"
-                      data-deadline-id="${escapeHtml(item.id)}"
-                      aria-label="Delete ${escapeHtml(item.title)}"
-                      title="Delete event"
-                    >×</button>
-                  </span>
-                </div>
-                <div class="sched-title">${escapeHtml(item.title)}</div>
-              </div>
-            `);
-            return;
-          }
-
-          cardChunks.push(`
-            <div
-              class="schedule-card ${item.id ? "is-clickable" : ""} ${item.isCollegeContainer ? "is-college-container" : ""} ${cramClass}"
-              ${item.id ? `draggable="true" data-drag-kind="schedule" data-sched-id="${escapeHtml(item.id)}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}" role="button" tabindex="0"` : ""}
-            >
-              <div class="sched-top-row">
-                <span class="sched-time-group">
-                  <span class="status-dot ${dotClass}" aria-hidden="true"></span>
-                  <span class="sched-time">${escapeHtml(item.time)}</span>
-                </span>
-                <span class="sched-code-group">
-                  ${conflictHtml}
-                  ${attendanceHtml}
-                  <span class="sched-code">${escapeHtml(codeText)}</span>
-                </span>
-              </div>
-              <div class="sched-title">${escapeHtml(item.title)}</div>
-            </div>
-          `);
-        });
-
-        if (day.isToday && !nowLineInserted && visibleItems.length > 0) {
-          cardChunks.push(
-            `<div class="ist-now-line" aria-hidden="true"><span class="ist-now-label">NOW ${escapeHtml(istNow.label)}</span></div>`
-          );
-        }
-
-        const cardsHtml = cardChunks.length
-          ? `<div class="day-items-wrap">${cardChunks.join("")}</div>`
-          : `<div class="day-empty">No items</div>`;
-
-        const colClasses = ["day-column"];
-        if (day.isPast) colClasses.push("is-past");
-        if (day.isToday) colClasses.push("is-today");
-        if (day.isHoliday) colClasses.push("is-holiday");
-
+        const cls = ["ta-day-header"];
+        if (day.isPast) cls.push("is-past");
+        if (day.isToday) cls.push("is-today");
+        if (day.isHoliday) cls.push("is-holiday");
         return `
-          <div class="${colClasses.join(" ")}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}">
-            <div class="day-header">
-              <span class="day-name">${escapeHtml(day.label)}</span>
-              <span class="day-header-actions">
-                ${day.isHoliday ? '<span class="holiday-pill">Holiday</span>' : ""}
-                <button
-                  type="button"
-                  class="day-holiday-btn"
-                  data-holiday-date="${escapeHtml(day.isoDate)}"
-                  title="${day.isHoliday ? "Unmark holiday" : "Mark as Holiday / No College"}"
-                  aria-label="Toggle holiday for ${escapeHtml(day.dateLabel)}"
-                >${day.isHoliday ? "✓" : "○"}</button>
-                <button
-                  type="button"
-                  class="day-add-btn"
-                  data-add-date="${escapeHtml(day.isoDate)}"
-                  title="Quick-add event or task"
-                  aria-label="Add item on ${escapeHtml(day.dateLabel)}"
-                >+</button>
-              </span>
-              <span class="day-date">${escapeHtml(day.dateLabel)}</span>
-            </div>
-            <div class="day-items">${cardsHtml}</div>
+          <div class="${cls.join(" ")}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}">
+            <span class="day-name">${escapeHtml(day.label)}</span>
+            <span class="day-header-actions">
+              ${day.isHoliday ? '<span class="holiday-pill">Holiday</span>' : ""}
+              <button type="button" class="day-holiday-btn" data-holiday-date="${escapeHtml(day.isoDate)}" title="${day.isHoliday ? "Unmark holiday" : "Mark as Holiday / No College"}">${day.isHoliday ? "✓" : "○"}</button>
+              <button type="button" class="day-add-btn" data-add-date="${escapeHtml(day.isoDate)}" title="Quick-add event or task">+</button>
+            </span>
+            <span class="day-date">${escapeHtml(day.dateLabel)}</span>
           </div>
         `;
       })
       .join("");
+
+    const allDayCellsHtml = days
+      .map((day) => {
+        const untimedTasks = day.items.filter(
+          (item) => activeCategories.has(item.category) && item.isDeadline && !item.isTimedSlot
+        );
+        const cards = untimedTasks
+          .map((item) => {
+            const isDone = completedDeadlineIds.has(item.id);
+            return `
+              <div
+                class="schedule-card is-clickable ${isDone ? "deadline-done" : ""}"
+                draggable="true"
+                data-drag-kind="deadline"
+                data-dl-id="${escapeHtml(item.id)}"
+                data-day-iso="${escapeHtml(day.isoDate)}"
+                data-day-key="${escapeHtml(day.key)}"
+                role="button"
+                tabindex="0"
+              >
+                <div class="sched-top-row">
+                  <span class="sched-time-group">
+                    <span class="status-dot dot-red" aria-hidden="true"></span>
+                    <span class="sched-time">${escapeHtml(item.time)}</span>
+                  </span>
+                  <span class="sched-code-group">
+                    <span class="sched-code">${escapeHtml(item.badgeLabel || "DUE")}</span>
+                    <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
+                  </span>
+                </div>
+                <label class="sched-title-row">
+                  <input type="checkbox" class="deadline-check" data-deadline-id="${escapeHtml(item.id)}" ${isDone ? "checked" : ""} />
+                  <span class="sched-title deadline-strike">${escapeHtml(item.title)}</span>
+                </label>
+              </div>
+            `;
+          })
+          .join("");
+        return `<div class="ta-allday-cell" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}">${cards}</div>`;
+      })
+      .join("");
+
+    const hourGridLines = [];
+    for (let h = minHour; h < maxHour; h++) {
+      const topPx = (h - minHour) * PX_PER_HOUR;
+      hourGridLines.push(`<div class="ta-hour-line" style="top: ${topPx}px;"></div>`);
+      hourGridLines.push(`<div class="ta-half-line" style="top: ${topPx + 30}px;"></div>`);
+    }
+    const gridLinesHtml = hourGridLines.join("");
+
+    const dayBodiesHtml = days
+      .map((day) => {
+        let visibleItems = day.items.filter(
+          (item) => activeCategories.has(item.category) && !(item.isDeadline && !item.isTimedSlot)
+        );
+        if (cramModeEnabled) {
+          visibleItems = visibleItems.filter((item) =>
+            item.category === "study" ? item.topicId && cramTopicIds.has(item.topicId) : true
+          );
+        }
+
+        const timedOnly = visibleItems.filter(
+          (it) => !it.isCollegeContainer && !it.isUntimedCollegeEvent
+        );
+        assignSideBySideLayout(timedOnly);
+
+        const cardsHtml = visibleItems
+          .map((item) => {
+            const subj = item.subjectId ? subjectById.get(item.subjectId) : null;
+            const isTask = Boolean(item.isDeadline && item.id);
+            const isEvent = Boolean(item.isEvent && item.id);
+            let codeText = "TASK";
+            if (item.badgeLabel) codeText = item.badgeLabel;
+            else if (item.autoPlanned) codeText = "PRIO";
+            else if (subj) codeText = subj.code;
+            else if (isEvent) {
+              codeText = /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical)\b/i.test(String(item.title || "")) ? "EXAM" : "EVENT";
+            } else if (isTask) codeText = "DUE";
+            else if (item.category === "lecture") codeText = "CLASS";
+            else if (item.category === "study") codeText = "STUDY";
+            else if (item.category === "extracurricular") codeText = "CLUB";
+
+            const dotClass = isEvent ? "dot-amber" : getCategoryDotClass(item.category);
+            const isDone = isTask && completedDeadlineIds.has(item.id);
+            const topPx = Math.max(0, item.effectiveStartMins - startOffsetMins);
+            const durationMins = Math.max(28, item.effectiveEndMins - item.effectiveStartMins);
+
+            let posStyle = `top: ${topPx}px; height: ${durationMins}px; left: 3px; width: calc(100% - 6px);`;
+            if (item.isUntimedCollegeEvent) {
+              posStyle = `top: ${topPx + 22}px; height: 46px; left: 8px; width: calc(100% - 14px);`;
+            } else if (!item.isCollegeContainer && item._totalCols > 1) {
+              const pctW = 100 / item._totalCols;
+              const pctL = item._colIndex * pctW;
+              posStyle = `top: ${topPx}px; height: ${durationMins}px; left: calc(${pctL}% + 2px); width: calc(${pctW}% - 4px);`;
+            }
+
+            const unackConflict = item.hasConflict && !item.conflictAcknowledged;
+            const ackConflict = item.hasConflict && item.conflictAcknowledged;
+            const conflictCls = unackConflict ? "has-unack-conflict" : ackConflict ? "has-ack-conflict" : "";
+            const conflictBtn = item.hasConflict
+              ? `<button type="button" class="conflict-pill open-conflict-btn" title="Resolve conflict">!</button>`
+              : "";
+
+            let attendanceHtml = "";
+            if (codeText === "CLASS" && !item.isCollegeContainer) {
+              const attStats = getSubjectAttendanceStats(item.title);
+              if (attStats) {
+                attendanceHtml = `<span class="attendance-chip ${attStats.pct < 75 ? "is-low" : ""}">${attStats.pct}%</span>`;
+              }
+            }
+
+            if (isEvent) {
+              return `
+                <div
+                  class="ta-event-card is-clickable sched-event-card ${item.isUntimedCollegeEvent ? "sched-college-sub" : ""} ${conflictCls}"
+                  style="${posStyle}"
+                  draggable="true"
+                  data-drag-kind="deadline"
+                  data-dl-id="${escapeHtml(item.id)}"
+                  data-day-iso="${escapeHtml(day.isoDate)}"
+                  data-day-key="${escapeHtml(day.key)}"
+                  role="button"
+                  tabindex="0"
+                >
+                  <div class="sched-top-row">
+                    <span class="sched-time-group">
+                      <span class="status-dot ${dotClass}"></span>
+                      <span class="sched-time">${escapeHtml(item.time)}</span>
+                    </span>
+                    <span class="sched-code-group">
+                      ${conflictBtn}
+                      <span class="sched-code">${escapeHtml(codeText)}</span>
+                      <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
+                    </span>
+                  </div>
+                  <div class="sched-title">${escapeHtml(item.title)}</div>
+                </div>
+              `;
+            }
+
+            if (isTask) {
+              return `
+                <div
+                  class="ta-event-card is-clickable ${isDone ? "deadline-done" : ""} ${conflictCls}"
+                  style="${posStyle}"
+                  draggable="true"
+                  data-drag-kind="deadline"
+                  data-dl-id="${escapeHtml(item.id)}"
+                  data-day-iso="${escapeHtml(day.isoDate)}"
+                  data-day-key="${escapeHtml(day.key)}"
+                  role="button"
+                  tabindex="0"
+                >
+                  <div class="sched-top-row">
+                    <span class="sched-time-group">
+                      <span class="status-dot ${dotClass}"></span>
+                      <span class="sched-time">${escapeHtml(item.time)}</span>
+                    </span>
+                    <span class="sched-code-group">
+                      ${conflictBtn}
+                      <span class="sched-code">${escapeHtml(codeText)}</span>
+                      <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
+                    </span>
+                  </div>
+                  <label class="sched-title-row">
+                    <input type="checkbox" class="deadline-check" data-deadline-id="${escapeHtml(item.id)}" ${isDone ? "checked" : ""} />
+                    <span class="sched-title deadline-strike">${escapeHtml(item.title)}</span>
+                  </label>
+                </div>
+              `;
+            }
+
+            return `
+              <div
+                class="ta-event-card ${item.id ? "is-clickable" : ""} ${item.isCollegeContainer ? "is-college-container" : ""} ${conflictCls}"
+                style="${posStyle}"
+                ${item.id ? `draggable="true" data-drag-kind="schedule" data-sched-id="${escapeHtml(item.id)}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}" role="button" tabindex="0"` : ""}
+              >
+                <div class="sched-top-row">
+                  <span class="sched-time-group">
+                    <span class="status-dot ${dotClass}"></span>
+                    <span class="sched-time">${escapeHtml(item.time)}</span>
+                  </span>
+                  <span class="sched-code-group">
+                    ${conflictBtn}
+                    ${attendanceHtml}
+                    <span class="sched-code">${escapeHtml(codeText)}</span>
+                  </span>
+                </div>
+                <div class="sched-title">${escapeHtml(item.title)}</div>
+              </div>
+            `;
+          })
+          .join("");
+
+        let nowLineHtml = "";
+        if (day.isToday && istNow.mins >= startOffsetMins && istNow.mins <= maxHour * 60) {
+          nowLineHtml = `<div class="ta-now-line" style="top: ${istNow.mins - startOffsetMins}px;"></div>`;
+        }
+
+        const cls = ["ta-day-body"];
+        if (day.isPast) cls.push("is-past");
+        if (day.isHoliday) cls.push("is-holiday");
+
+        return `
+          <div class="${cls.join(" ")}" style="height: ${totalHeight}px;" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}">
+            ${gridLinesHtml}
+            ${cardsHtml}
+            ${nowLineHtml}
+          </div>
+        `;
+      })
+      .join("");
+
+    grid.innerHTML = `
+      <div class="time-axis-grid">
+        <div class="time-gutter-corner time-gutter-left">IST</div>
+        ${headersHtml}
+        <div class="time-gutter-corner time-gutter-right">IST</div>
+
+        <div class="time-gutter-allday time-gutter-left">Due</div>
+        ${allDayCellsHtml}
+        <div class="time-gutter-allday time-gutter-right">Due</div>
+
+        <div class="time-gutter-body time-gutter-left" style="height: ${totalHeight}px;">
+          ${buildGutterLabelsHtml(hasTodayInWeek)}
+        </div>
+        ${dayBodiesHtml}
+        <div class="time-gutter-body time-gutter-right" style="height: ${totalHeight}px;">
+          ${buildGutterLabelsHtml(hasTodayInWeek)}
+        </div>
+      </div>
+    `;
   }
 
   function renderMonthlyGrid() {
@@ -1670,7 +1911,7 @@
       });
 
       weeklyGridEl.addEventListener("dragstart", (e) => {
-        const card = e.target.closest(".schedule-card[draggable='true']");
+        const card = e.target.closest(".ta-event-card[draggable='true'], .schedule-card[draggable='true']");
         if (!card) return;
         draggedPayload = {
           kind: card.dataset.dragKind,
@@ -1686,14 +1927,16 @@
       });
 
       weeklyGridEl.addEventListener("dragend", (e) => {
-        const card = e.target.closest(".schedule-card");
+        const card = e.target.closest(".ta-event-card, .schedule-card");
         if (card) card.classList.remove("is-dragging");
-        weeklyGridEl.querySelectorAll(".day-column.drag-over").forEach((col) => col.classList.remove("drag-over"));
+        weeklyGridEl
+          .querySelectorAll(".ta-day-body.drag-over, .ta-day-header.drag-over, .ta-allday-cell.drag-over")
+          .forEach((col) => col.classList.remove("drag-over"));
         draggedPayload = null;
       });
 
       weeklyGridEl.addEventListener("dragover", (e) => {
-        const col = e.target.closest(".day-column");
+        const col = e.target.closest(".ta-day-body, .ta-day-header, .ta-allday-cell");
         if (!col || !draggedPayload) return;
         e.preventDefault();
         if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
@@ -1701,14 +1944,14 @@
       });
 
       weeklyGridEl.addEventListener("dragleave", (e) => {
-        const col = e.target.closest(".day-column");
+        const col = e.target.closest(".ta-day-body, .ta-day-header, .ta-allday-cell");
         if (col && !col.contains(e.relatedTarget)) {
           col.classList.remove("drag-over");
         }
       });
 
       weeklyGridEl.addEventListener("drop", (e) => {
-        const col = e.target.closest(".day-column");
+        const col = e.target.closest(".ta-day-body, .ta-day-header, .ta-allday-cell");
         if (!col || !draggedPayload || !activeUserId) return;
         e.preventDefault();
         col.classList.remove("drag-over");
@@ -1722,26 +1965,39 @@
             currentUserData.deadlines[dlIdx] = {
               ...currentUserData.deadlines[dlIdx],
               dueDate: toIso,
-              due_date: toIso
+              due_date: toIso,
+              conflictAcknowledged: false,
+              conflict_acknowledged: false
             };
             customEntries.deadlines = currentUserData.deadlines;
             saveUserData(activeUserId, currentUserData);
             refreshAllViews();
             showToast(`✓ Moved to ${toIso}.`);
+            checkAndPromptConflicts();
           }
         } else if (draggedPayload.kind === "schedule") {
           const sIdx = currentUserData.schedule_items.findIndex((s) => s.id === draggedPayload.id);
           if (sIdx >= 0) {
             const orig = currentUserData.schedule_items[sIdx];
             if (orig.dateIso || orig.date_iso) {
-              currentUserData.schedule_items[sIdx] = { ...orig, dayKey: toKey, dateIso: toIso };
+              currentUserData.schedule_items[sIdx] = {
+                ...orig,
+                dayKey: toKey,
+                dateIso: toIso,
+                conflictAcknowledged: false
+              };
             } else {
-              currentUserData.schedule_items[sIdx] = { ...orig, dayKey: toKey };
+              currentUserData.schedule_items[sIdx] = {
+                ...orig,
+                dayKey: toKey,
+                conflictAcknowledged: false
+              };
             }
             customEntries.scheduleItems = currentUserData.schedule_items;
             saveUserData(activeUserId, currentUserData);
             refreshAllViews();
             showToast(`✓ Rescheduled to ${toKey.toUpperCase()}.`);
+            checkAndPromptConflicts();
           }
         }
         draggedPayload = null;
@@ -1820,6 +2076,7 @@
       }
       closeTimetableModal();
       showToast(`✓ Imported ${importedCount} timetable items${viaLabel}.`);
+      checkAndPromptConflicts();
     }
 
     if (importTimetableBtn && ttBackdrop) {
@@ -3348,6 +3605,7 @@
         dlTitleInput.value = "";
         refreshAllViews();
         closeModal();
+        checkAndPromptConflicts();
       });
     }
 
@@ -4263,11 +4521,12 @@
         e.target.closest(".sched-title-row") ||
         e.target.closest(".deadline-delete-btn") ||
         e.target.closest(".day-add-btn") ||
-        e.target.closest(".day-holiday-btn")
+        e.target.closest(".day-holiday-btn") ||
+        e.target.closest(".open-conflict-btn")
       ) {
         return;
       }
-      const card = e.target.closest(".schedule-card.is-clickable");
+      const card = e.target.closest(".ta-event-card.is-clickable, .schedule-card.is-clickable");
       if (!card) return;
       if (card.dataset.dlId) {
         openDeadlineModal(card.dataset.dlId, card.dataset.dayIso, card.dataset.dayKey);
@@ -4278,7 +4537,7 @@
 
     weeklyGrid.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== " ") return;
-      const card = e.target.closest(".schedule-card.is-clickable");
+      const card = e.target.closest(".ta-event-card.is-clickable, .schedule-card.is-clickable");
       if (!card) return;
       e.preventDefault();
       if (card.dataset.dlId) {
@@ -4287,6 +4546,15 @@
         openBlockModal(card.dataset.schedId, card.dataset.dayIso, card.dataset.dayKey);
       }
     });
+
+    openCardEditHelper = (item, dateIso, dayKey) => {
+      if (!item) return;
+      if (item.isEvent || item.isDeadline) {
+        openDeadlineModal(item.id, dateIso, dayKey);
+      } else if (item.id) {
+        openBlockModal(item.id, dateIso, dayKey);
+      }
+    };
 
     [closeBtn, editCancelBtn, splitCancelBtn].forEach((btn) => {
       if (btn) btn.addEventListener("click", closeBlockModal);
@@ -4839,11 +5107,21 @@
         }
       }
 
+      if (Array.isArray(data.attendance)) {
+        const prevAtt = JSON.stringify(currentUserData.syncedAttendance || []);
+        const nextAtt = JSON.stringify(data.attendance);
+        if (prevAtt !== nextAtt) {
+          currentUserData.syncedAttendance = data.attendance;
+          changed = true;
+        }
+      }
+
       if (changed) {
         currentUserData.syncedIds = Array.from(seen);
         currentUserData.preferences.graphFilters = Array.from(activeGraphGroups);
         saveUserData(activeUserId, currentUserData, { skipContextSync: true });
         refreshAllViews();
+        checkAndPromptConflicts();
       }
     } catch {
       // Offline fallback
@@ -4891,6 +5169,266 @@
     });
   }
 
+  let openCardEditHelper = null;
+  let openConflictModalHelper = null;
+
+  function checkAndPromptConflicts(forceOpen = false) {
+    const days = buildEnrichedWeeklyDays(currentWeekOffset);
+    const conflicts = detectConflictsForUser(days);
+    updateConflictsHeaderPill(conflicts);
+    if (conflicts.length > 0 && openConflictModalHelper) {
+      if (forceOpen || !document.getElementById("conflict-modal-backdrop")?.classList.contains("hidden")) {
+        openConflictModalHelper(conflicts);
+      } else {
+        openConflictModalHelper(conflicts);
+      }
+    }
+  }
+
+  function initConflictModal() {
+    const backdrop = document.getElementById("conflict-modal-backdrop");
+    const closeBtn = document.getElementById("conflict-modal-close");
+    const stepBadge = document.getElementById("conflict-step-badge");
+    const compBox = document.getElementById("conflict-comparison-box");
+    const suggWrap = document.getElementById("conflict-suggestions-wrap");
+    const suggList = document.getElementById("conflict-suggestions-list");
+    const keepBtn = document.getElementById("conflict-keep-btn");
+    const autoSuggBtn = document.getElementById("conflict-autosuggest-btn");
+    const cancelClassBtn = document.getElementById("conflict-cancel-class-btn");
+    const customEditBtn = document.getElementById("conflict-custom-edit-btn");
+    const reviewLaterBtn = document.getElementById("conflict-review-later-btn");
+    const headerPillBtn = document.getElementById("conflicts-pill-btn");
+    const weeklyGrid = document.getElementById("weekly-grid");
+
+    if (!backdrop) return;
+
+    let queue = [];
+    let currentIdx = 0;
+
+    function closeConflictModal() {
+      backdrop.classList.add("hidden");
+    }
+
+    function computeFreeSlotSuggestions(conflict) {
+      const days = buildEnrichedWeeklyDays(currentWeekOffset);
+      const dayObj = days.find((d) => d.isoDate === conflict.date);
+      const targetItem = conflict.b.isEvent || conflict.b.isDeadline ? conflict.b : conflict.a;
+      const dur = Math.max(30, Math.min(120, targetItem.effectiveEndMins - targetItem.effectiveStartMins));
+      const busy = (dayObj ? dayObj.items : [])
+        .filter((it) => !it.isCollegeContainer && !it.isUntimedCollegeEvent && it.isTimedSlot && it.id !== targetItem.id)
+        .map((it) => [it.effectiveStartMins, it.effectiveEndMins])
+        .sort((x, y) => x[0] - y[0]);
+
+      const slots = [];
+      let cursor = 8 * 60;
+      const dayEnd = 22 * 60 + 30;
+      for (const [bS, bE] of busy) {
+        if (bS - cursor >= dur) {
+          slots.push({ date: conflict.date, start: formatMinutes24(cursor), end: formatMinutes24(cursor + dur) });
+          if (slots.length >= 2) break;
+        }
+        cursor = Math.max(cursor, bE);
+      }
+      if (slots.length < 2 && dayEnd - cursor >= dur) {
+        slots.push({ date: conflict.date, start: formatMinutes24(cursor), end: formatMinutes24(cursor + dur) });
+      }
+      // Evening / next-day fallback
+      if (slots.length === 0) {
+        const dt = parseLocalDate(conflict.date);
+        dt.setDate(dt.getDate() + 1);
+        slots.push({ date: formatIsoDate(dt), start: "18:30", end: formatMinutes24(18 * 60 + 30 + dur) });
+      }
+      return { targetItem, slots };
+    }
+
+    function renderCurrentConflict() {
+      if (currentIdx >= queue.length) {
+        closeConflictModal();
+        refreshAllViews();
+        return;
+      }
+      const c = queue[currentIdx];
+      if (stepBadge) stepBadge.textContent = `Conflict ${currentIdx + 1} of ${queue.length} (${c.kind.toUpperCase()})`;
+      if (compBox) {
+        compBox.innerHTML = `
+          <div class="conflict-item-row">
+            <strong>${escapeHtml(c.a.title)}</strong>
+            <span class="conflict-item-time">${escapeHtml(c.date)} • ${escapeHtml(c.a.time)}</span>
+          </div>
+          <div class="conflict-item-row">
+            <strong>${escapeHtml(c.b.title)}</strong>
+            <span class="conflict-item-time">${escapeHtml(c.date)} • ${escapeHtml(c.b.time)}</span>
+          </div>
+        `;
+      }
+      if (suggWrap) suggWrap.classList.add("hidden");
+      if (suggList) suggList.innerHTML = "";
+
+      const hasClassOverlap =
+        (c.a.category === "lecture" && !c.a.isCollegeContainer) ||
+        (c.b.category === "lecture" && !c.b.isCollegeContainer);
+      if (cancelClassBtn) cancelClassBtn.classList.toggle("hidden", !hasClassOverlap);
+
+      backdrop.classList.remove("hidden");
+    }
+
+    openConflictModalHelper = (conflicts) => {
+      queue = conflicts;
+      currentIdx = 0;
+      renderCurrentConflict();
+    };
+
+    if (headerPillBtn) {
+      headerPillBtn.addEventListener("click", () => checkAndPromptConflicts(true));
+    }
+
+    if (weeklyGrid) {
+      weeklyGrid.addEventListener("click", (e) => {
+        const btn = e.target.closest(".open-conflict-btn");
+        if (!btn) return;
+        e.stopPropagation();
+        checkAndPromptConflicts(true);
+      });
+    }
+
+    if (keepBtn) {
+      keepBtn.addEventListener("click", async () => {
+        const c = queue[currentIdx];
+        if (!c || !activeUserId) return;
+        const idsToAck = [c.a.id, c.b.id].filter(Boolean);
+        currentUserData.deadlines = currentUserData.deadlines.map((d) =>
+          idsToAck.includes(d.id) ? { ...d, conflictAcknowledged: true, conflict_acknowledged: true } : d
+        );
+        currentUserData.schedule_items = currentUserData.schedule_items.map((s) =>
+          idsToAck.includes(s.id) ? { ...s, conflictAcknowledged: true, conflict_acknowledged: true } : s
+        );
+        customEntries.deadlines = currentUserData.deadlines;
+        customEntries.scheduleItems = currentUserData.schedule_items;
+        saveUserData(activeUserId, currentUserData);
+
+        if (currentUserData.telegramLinkCode && idsToAck.length) {
+          fetch("/api/acknowledge-conflict", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code: currentUserData.telegramLinkCode, ids: idsToAck })
+          }).catch(() => {});
+        }
+        currentIdx += 1;
+        renderCurrentConflict();
+        showToast("✓ Overlap acknowledged.");
+      });
+    }
+
+    if (autoSuggBtn && suggWrap && suggList) {
+      autoSuggBtn.addEventListener("click", () => {
+        const c = queue[currentIdx];
+        if (!c) return;
+        const { targetItem, slots } = computeFreeSlotSuggestions(c);
+        suggWrap.classList.remove("hidden");
+        suggList.innerHTML = slots
+          .map(
+            (sl) => `
+              <button
+                type="button"
+                class="ghost-btn conflict-slot-btn"
+                data-move-id="${escapeHtml(targetItem.id)}"
+                data-move-kind="${targetItem.isEvent || targetItem.isDeadline ? "deadline" : "schedule"}"
+                data-move-date="${escapeHtml(sl.date)}"
+                data-move-start="${escapeHtml(sl.start)}"
+                data-move-end="${escapeHtml(sl.end)}"
+              >
+                Move "${escapeHtml(targetItem.title)}" to ${escapeHtml(sl.date)} ${escapeHtml(sl.start)}–${escapeHtml(sl.end)}
+              </button>
+            `
+          )
+          .join("");
+      });
+
+      suggList.addEventListener("click", (e) => {
+        const btn = e.target.closest(".conflict-slot-btn");
+        if (!btn || !activeUserId) return;
+        const id = btn.dataset.moveId;
+        const kind = btn.dataset.moveKind;
+        const nextDate = btn.dataset.moveDate;
+        const nextStart = btn.dataset.moveStart;
+        const nextEnd = btn.dataset.moveEnd;
+        const timeStr = `${nextStart}–${nextEnd}`;
+
+        if (kind === "deadline") {
+          const idx = currentUserData.deadlines.findIndex((d) => d.id === id);
+          if (idx >= 0) {
+            currentUserData.deadlines[idx] = {
+              ...currentUserData.deadlines[idx],
+              dueDate: nextDate,
+              due_date: nextDate,
+              startTime: nextStart,
+              start_time: nextStart,
+              endTime: nextEnd,
+              end_time: nextEnd,
+              hasExplicitTime: true,
+              has_explicit_time: true,
+              time: timeStr,
+              time_label: timeStr
+            };
+            customEntries.deadlines = currentUserData.deadlines;
+          }
+        } else {
+          const idx = currentUserData.schedule_items.findIndex((s) => s.id === id);
+          if (idx >= 0) {
+            currentUserData.schedule_items[idx] = {
+              ...currentUserData.schedule_items[idx],
+              time: timeStr,
+              time_label: timeStr
+            };
+            customEntries.scheduleItems = currentUserData.schedule_items;
+          }
+        }
+        saveUserData(activeUserId, currentUserData);
+        currentIdx += 1;
+        renderCurrentConflict();
+        showToast(`✓ Moved to ${nextDate} ${timeStr}.`);
+      });
+    }
+
+    if (cancelClassBtn) {
+      cancelClassBtn.addEventListener("click", () => {
+        const c = queue[currentIdx];
+        if (!c || !activeUserId) return;
+        const classItem = c.a.category === "lecture" ? c.a : c.b;
+        const idx = currentUserData.schedule_items.findIndex((s) => s.id === classItem.id);
+        if (idx >= 0) {
+          const prev = currentUserData.schedule_items[idx];
+          const ex = Array.isArray(prev.excludedDates) ? [...prev.excludedDates] : [];
+          if (!ex.includes(c.date)) ex.push(c.date);
+          currentUserData.schedule_items[idx] = { ...prev, excludedDates: ex };
+          customEntries.scheduleItems = currentUserData.schedule_items;
+          saveUserData(activeUserId, currentUserData);
+        }
+        currentIdx += 1;
+        renderCurrentConflict();
+        showToast(`✓ Cancelled ${classItem.title} on ${c.date} only.`);
+      });
+    }
+
+    if (customEditBtn) {
+      customEditBtn.addEventListener("click", () => {
+        const c = queue[currentIdx];
+        closeConflictModal();
+        if (c && openCardEditHelper) {
+          const target = c.b.isEvent || c.b.isDeadline ? c.b : c.a;
+          openCardEditHelper(target, c.date, c.dayKey);
+        }
+      });
+    }
+
+    [closeBtn, reviewLaterBtn].forEach((b) => {
+      if (b) b.addEventListener("click", closeConflictModal);
+    });
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) closeConflictModal();
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // Bootstrap
   // ---------------------------------------------------------------------------
@@ -4908,11 +5446,15 @@
     initPrivacyAndProfileControls();
     initTelegramModal();
     initBlockModal();
+    initConflictModal();
     initResetButton();
 
     if (activeUser) {
       showDashboardForUser(activeUser);
       syncFromBackend(true);
+      if (window.location.search.includes("openConflicts=1")) {
+        setTimeout(() => checkAndPromptConflicts(true), 450);
+      }
     } else {
       showLoginScreen();
     }
