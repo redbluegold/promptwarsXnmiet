@@ -3277,20 +3277,50 @@ body {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
   background: #0b0c0f;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
 }
 
-.time-axis-grid {
-  --hour-height: clamp(32px, calc((100vh - 235px) / 14), 44px);
+.calendar-shell {
+  --hour-height: clamp(32px, calc((100vh - 250px) / 14), 44px);
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 980px;
+  overflow: hidden;
+  background: #0b0c0f;
+}
+
+.ta-fixed-top {
   display: grid;
-  grid-template-columns: 46px repeat(7, minmax(145px, 1fr)) 46px;
-  min-width: 1107px;
+  grid-template-columns: 46px repeat(7, minmax(0, 1fr)) 46px;
+  flex-shrink: 0;
+  background: #0b0c0f;
+  z-index: 30;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  scrollbar-gutter: stable;
+  overflow-y: hidden;
+}
+
+.ta-scroll-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  background: #0b0c0f;
+}
+
+.ta-scroll-grid {
+  display: grid;
+  grid-template-columns: 46px repeat(7, minmax(0, 1fr)) 46px;
   position: relative;
 }
 
 .time-gutter-corner {
-  position: sticky;
-  top: 52px;
-  z-index: 35;
+  position: relative;
   background: #0b0c0f;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   display: flex;
@@ -3302,10 +3332,8 @@ body {
 }
 
 .time-gutter-allday {
-  position: sticky;
-  z-index: 25;
+  position: relative;
   background: #0b0c0f;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3315,19 +3343,15 @@ body {
 }
 
 .time-gutter-left {
-  left: 0;
   border-right: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .time-gutter-right {
-  right: 0;
   border-left: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .ta-day-header {
-  position: sticky;
-  top: 52px;
-  z-index: 30;
+  position: relative;
   padding: 6px 8px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   border-right: 1px solid rgba(255, 255, 255, 0.06);
@@ -3338,6 +3362,122 @@ body {
   background: #0b0c0f;
   min-width: 0;
   overflow: hidden;
+}
+
+.ta-due-chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: #1a1216;
+  border: 1px solid rgba(244, 63, 94, 0.22);
+  border-left: 3px solid #f43f5e;
+  font-size: 11px;
+  line-height: 1.2;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ta-due-chip-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.ta-due-chip-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-heading);
+  font-weight: 500;
+}
+
+.ta-due-chip .deadline-delete-btn {
+  opacity: 0;
+  pointer-events: none;
+  flex-shrink: 0;
+  margin-left: 4px;
+  width: 14px;
+  height: 14px;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-meta);
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.ta-due-chip:hover .deadline-delete-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.ta-due-chip .deadline-delete-btn:hover {
+  color: #f43f5e;
+}
+
+.ta-due-chip.deadline-done {
+  opacity: 0.5;
+}
+
+.ta-due-chip.deadline-done .deadline-strike {
+  text-decoration: line-through;
+}
+
+@media (min-width: 1024px) {
+  #weekly-overview.section {
+    height: calc(100vh - 52px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+
+  #weekly-overview .smart-planner-bar {
+    padding: 5px 10px;
+    margin-bottom: 6px;
+    flex-shrink: 0;
+  }
+
+  #weekly-overview .weekly-legend {
+    min-height: 28px;
+    padding: 2px 0;
+    margin-bottom: 6px;
+    flex-shrink: 0;
+  }
+
+  #weekly-overview .section-header {
+    margin-bottom: 8px;
+    flex-shrink: 0;
+  }
+
+  #weekly-overview .weekly-layout {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  #weekly-overview .weekly-main-col,
+  #weekly-overview .weekly-view-panel {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  #weekly-overview .attendance-summary-card {
+    flex-shrink: 0;
+    margin-top: 8px;
+    padding: 8px 12px;
+  }
 }
 
 .ta-day-header-left {

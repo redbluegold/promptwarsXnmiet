@@ -1591,9 +1591,11 @@
         const cards = untimedTasks
           .map((item) => {
             const isDone = completedDeadlineIds.has(item.id);
+            const tip = `${item.title} · ${item.time || "11:59 PM"} · ${item.badgeLabel || "DUE"}`;
             return `
               <div
-                class="schedule-card is-clickable ${isDone ? "deadline-done" : ""}"
+                class="ta-due-chip is-clickable ${isDone ? "deadline-done" : ""}"
+                title="${escapeHtml(tip)}"
                 draggable="true"
                 data-drag-kind="deadline"
                 data-dl-id="${escapeHtml(item.id)}"
@@ -1602,20 +1604,11 @@
                 role="button"
                 tabindex="0"
               >
-                <div class="sched-top-row">
-                  <span class="sched-time-group">
-                    <span class="status-dot dot-red" aria-hidden="true"></span>
-                    <span class="sched-time">${escapeHtml(item.time)}</span>
-                  </span>
-                  <span class="sched-code-group">
-                    <span class="sched-code">${escapeHtml(item.badgeLabel || "DUE")}</span>
-                    <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
-                  </span>
-                </div>
-                <label class="sched-title-row">
+                <label class="ta-due-chip-label">
                   <input type="checkbox" class="deadline-check" data-deadline-id="${escapeHtml(item.id)}" ${isDone ? "checked" : ""} />
-                  <span class="sched-title deadline-strike">${escapeHtml(item.title)}</span>
+                  <span class="ta-due-chip-title deadline-strike">${escapeHtml(item.title)}</span>
                 </label>
+                <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
               </div>
             `;
           })
@@ -1855,19 +1848,23 @@
       : "";
 
     grid.innerHTML = `
-      <div class="time-axis-grid">
-        <div class="time-gutter-corner time-gutter-left">IST</div>
-        ${headersHtml}
-        <div class="time-gutter-corner time-gutter-right">IST</div>
-
-        ${allDayRowHtml}
-
-        <div class="time-gutter-body time-gutter-left" style="height: ${totalHeightExpr};">
-          ${buildGutterLabelsHtml(hasTodayInWeek)}
+      <div class="calendar-shell time-axis-grid-vars">
+        <div class="ta-fixed-top">
+          <div class="time-gutter-corner time-gutter-left">IST</div>
+          ${headersHtml}
+          <div class="time-gutter-corner time-gutter-right">IST</div>
+          ${allDayRowHtml}
         </div>
-        ${dayBodiesHtml}
-        <div class="time-gutter-body time-gutter-right" style="height: ${totalHeightExpr};">
-          ${buildGutterLabelsHtml(hasTodayInWeek)}
+        <div class="ta-scroll-body">
+          <div class="ta-scroll-grid">
+            <div class="time-gutter-body time-gutter-left" style="height: ${totalHeightExpr};">
+              ${buildGutterLabelsHtml(hasTodayInWeek)}
+            </div>
+            ${dayBodiesHtml}
+            <div class="time-gutter-body time-gutter-right" style="height: ${totalHeightExpr};">
+              ${buildGutterLabelsHtml(hasTodayInWeek)}
+            </div>
+          </div>
         </div>
       </div>
     `;
@@ -5103,6 +5100,7 @@
       if (
         e.target.closest(".deadline-check") ||
         e.target.closest(".sched-title-row") ||
+        e.target.closest(".ta-due-chip-label") ||
         e.target.closest(".deadline-delete-btn") ||
         e.target.closest(".day-add-btn") ||
         e.target.closest(".day-holiday-btn") ||
@@ -5110,7 +5108,7 @@
       ) {
         return;
       }
-      const card = e.target.closest(".ta-event-card.is-clickable, .schedule-card.is-clickable");
+      const card = e.target.closest(".ta-event-card.is-clickable, .schedule-card.is-clickable, .ta-due-chip.is-clickable");
       if (!card) return;
       if (card.dataset.dlId) {
         openDeadlineModal(card.dataset.dlId, card.dataset.dayIso, card.dataset.dayKey);
@@ -5121,7 +5119,7 @@
 
     weeklyGrid.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== " ") return;
-      const card = e.target.closest(".ta-event-card.is-clickable, .schedule-card.is-clickable");
+      const card = e.target.closest(".ta-event-card.is-clickable, .schedule-card.is-clickable, .ta-due-chip.is-clickable");
       if (!card) return;
       e.preventDefault();
       if (card.dataset.dlId) {
