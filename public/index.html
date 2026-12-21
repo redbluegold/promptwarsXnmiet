@@ -895,6 +895,46 @@
     </div>
   </div>
 
+  <!-- Import Timetable Modal (PDF/Image or Paste Text) -->
+  <div id="timetable-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tt-modal-title">
+    <div id="timetable-modal" class="add-modal">
+      <div class="modal-header">
+        <div>
+          <span class="onb-step-badge">AI Timetable Parser</span>
+          <h3 id="tt-modal-title" class="modal-title">Import Timetable</h3>
+        </div>
+        <button type="button" id="tt-modal-close" class="modal-close-btn" aria-label="Close modal">×</button>
+      </div>
+
+      <div class="tg-modal-body">
+        <div class="tg-method-card">
+          <div class="tg-method-title">Option 1 — Upload PDF or Image</div>
+          <p class="tg-modal-desc">Upload a college timetable PDF or screenshot (PNG, JPG, WEBP).</p>
+          <button type="button" id="tt-file-btn" class="planner-btn planner-btn-primary">
+            Choose PDF / Image
+          </button>
+        </div>
+
+        <div class="tg-method-card">
+          <label for="tt-paste-text" class="tg-method-title">Option 2 — Or Paste Schedule Text</label>
+          <textarea
+            id="tt-paste-text"
+            class="frost-input tt-paste-area"
+            rows="5"
+            placeholder="e.g. Mon 9:00-10:00 Maths, 10:00-11:00 Electrical&#10;Tue 11:00-12:00 C Programming&#10;Maths Quiz on 25th Dec"
+          ></textarea>
+          <div class="tt-paste-actions">
+            <button type="button" id="tt-parse-text-btn" class="planner-btn planner-btn-primary">
+              Parse Text
+            </button>
+          </div>
+        </div>
+
+        <div id="tt-modal-status" class="tg-polling-status hidden" role="status"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div id="studyos-toast" class="studyos-toast hidden" role="status" aria-live="polite"></div>
 

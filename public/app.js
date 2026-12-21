@@ -1023,9 +1023,22 @@
           ? visibleItems
               .map((item) => {
                 const subj = item.subjectId ? subjectById.get(item.subjectId) : null;
-                const codeText = item.autoPlanned ? "PRIO" : subj ? subj.code : "CLUB";
-                const dotClass = getCategoryDotClass(item.category);
                 const isDeadline = Boolean(item.isDeadline && item.id);
+                let codeText = "TASK";
+                if (item.autoPlanned) {
+                  codeText = "PRIO";
+                } else if (subj) {
+                  codeText = subj.code;
+                } else if (isDeadline) {
+                  codeText = item.type && item.type.toLowerCase().includes("exam") ? "EXAM" : "DUE";
+                } else if (item.category === "lecture") {
+                  codeText = "CLASS";
+                } else if (item.category === "study") {
+                  codeText = "STUDY";
+                } else if (item.category === "extracurricular") {
+                  codeText = "CLUB";
+                }
+                const dotClass = getCategoryDotClass(item.category);
                 const isDone = isDeadline && completedDeadlineIds.has(item.id);
 
                 let cramClass = "";
@@ -1051,7 +1064,16 @@
                           <span class="status-dot ${dotClass}" aria-hidden="true"></span>
                           <span class="sched-time">${escapeHtml(item.time)}</span>
                         </span>
-                        <span class="sched-code">${escapeHtml(codeText)}</span>
+                        <span class="sched-code-group">
+                          <span class="sched-code">${escapeHtml(codeText)}</span>
+                          <button
+                            type="button"
+                            class="deadline-delete-btn"
+                            data-deadline-id="${escapeHtml(item.id)}"
+                            aria-label="Delete ${escapeHtml(item.title)}"
+                            title="Delete deadline"
+                          >×</button>
+                        </span>
                       </div>
                       <label class="sched-title-row">
                         <input
@@ -1263,21 +1285,176 @@
       }
     }
 
-    if (importTimetableBtn && timetableFileInput) {
-      importTimetableBtn.addEventListener("click", () => {
-        timetableFileInput.click();
-      });
+    const ttBackdrop = document.getElementById("timetable-modal-backdrop");
+    const ttCloseBtn = document.getElementById("tt-modal-close");
+    const ttFileBtn = document.getElementById("tt-file-btn");
+    const ttPasteText = document.getElementById("tt-paste-text");
+    const ttParseTextBtn = document.getElementById("tt-parse-text-btn");
+    const ttModalStatus = document.getElementById("tt-modal-status");
+    const weeklyGridEl = document.getElementById("weekly-grid");
 
+    if (weeklyGridEl) {
+      weeklyGridEl.addEventListener("click", (e) => {
+        const delBtn = e.target.closest(".deadline-delete-btn");
+        if (!delBtn || !activeUserId) return;
+        e.stopPropagation();
+        const dlId = delBtn.dataset.deadlineId;
+        if (!dlId) return;
+        currentUserData.deadlines = currentUserData.deadlines.filter((d) => d.id !== dlId);
+        completedDeadlineIds.delete(dlId);
+        customEntries.deadlines = currentUserData.deadlines;
+        saveUserData(activeUserId, currentUserData);
+        refreshAllViews();
+        showToast("✓ Deadline removed.");
+      });
+    }
+
+    function setTimetableModalStatus(message, isVisible = true) {
+      if (!ttModalStatus) return;
+      ttModalStatus.textContent = message;
+      ttModalStatus.classList.toggle("hidden", !isVisible);
+    }
+
+    function closeTimetableModal() {
+      if (ttBackdrop) ttBackdrop.classList.add("hidden");
+      setTimetableModalStatus("", false);
+    }
+
+    function applyImportedTimetableResult(result, sourceLabel) {
+      const importedSchedule = Array.isArray(result.schedule_items)
+        ? result.schedule_items
+        : Array.isArray(result.items)
+          ? result.items
+          : [];
+      const importedExams = Array.isArray(result.exams) ? result.exams : [];
+      const importedCount =
+        typeof result.count === "number"
+          ? result.count
+          : importedSchedule.length + importedExams.length;
+
+      if (!activeCategories.has("lecture")) {
+        activeCategories.add("lecture");
+        writeStorage(STORAGE_KEYS.categories, JSON.stringify(Array.from(activeCategories)));
+        const lecChip = document.querySelector('#weekly-legend .legend-chip[data-cat="lecture"]');
+        if (lecChip) lecChip.classList.add("active");
+      }
+
+      const seen = new Set(currentUserData.syncedIds || []);
+      for (const item of importedSchedule) {
+        if (!item || !item.id) continue;
+        seen.add(`sched:${item.id}`);
+        if (!currentUserData.schedule_items.some((x) => x.id === item.id)) {
+          currentUserData.schedule_items.push(item);
+        }
+      }
+      for (const ex of importedExams) {
+        if (!ex || !ex.id) continue;
+        seen.add(`dl:${ex.id}`);
+        const exTitle = String(ex.title || "").trim().toLowerCase();
+        const exDue = ex.dueDate || ex.due_date || "";
+        const dup = currentUserData.deadlines.some(
+          (x) =>
+            x.id === ex.id ||
+            (String(x.title || "").trim().toLowerCase() === exTitle &&
+              (x.dueDate || x.due_date || "") === exDue)
+        );
+        if (!dup) {
+          currentUserData.deadlines.push(ex);
+        }
+      }
+      currentUserData.syncedIds = Array.from(seen);
+
+      if (activeUserId) {
+        saveUserData(activeUserId, currentUserData);
+      }
+      customEntries = {
+        subjects: currentUserData.subjects,
+        topics: currentUserData.topics,
+        deadlines: currentUserData.deadlines,
+        scheduleItems: currentUserData.schedule_items
+      };
+      refreshAllViews();
+
+      const viaLabel = result.provider ? ` via ${result.provider}` : "";
+      if (plannerStatusEl) {
+        plannerStatusEl.textContent = `Imported ${importedCount} items from ${sourceLabel}${viaLabel}`;
+      }
+      closeTimetableModal();
+      showToast(`✓ Imported ${importedCount} timetable items${viaLabel}.`);
+    }
+
+    if (importTimetableBtn && ttBackdrop) {
+      importTimetableBtn.addEventListener("click", () => {
+        setTimetableModalStatus("", false);
+        ttBackdrop.classList.remove("hidden");
+      });
+    }
+    if (ttCloseBtn) ttCloseBtn.addEventListener("click", closeTimetableModal);
+    if (ttBackdrop) {
+      ttBackdrop.addEventListener("click", (e) => {
+        if (e.target === ttBackdrop) closeTimetableModal();
+      });
+    }
+    if (ttFileBtn && timetableFileInput) {
+      ttFileBtn.addEventListener("click", () => timetableFileInput.click());
+    }
+
+    if (ttParseTextBtn && ttPasteText) {
+      ttParseTextBtn.addEventListener("click", async () => {
+        const text = ttPasteText.value.trim();
+        if (!text) {
+          setTimetableModalStatus("Paste some schedule text first.", true);
+          return;
+        }
+        const origLabel = ttParseTextBtn.textContent;
+        ttParseTextBtn.disabled = true;
+        ttParseTextBtn.textContent = "Parsing...";
+        setTimetableModalStatus("Parsing pasted schedule with AI...", true);
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 35000);
+        try {
+          const res = await fetch("/api/parse-timetable", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text }),
+            signal: controller.signal
+          });
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(`Parse failed (${res.status}): ${errText.slice(0, 120)}`);
+          }
+          const result = await res.json();
+          ttPasteText.value = "";
+          applyImportedTimetableResult(result, "pasted text");
+        } catch (err) {
+          const msg =
+            err.name === "AbortError"
+              ? "Parsing timed out. Try a shorter snippet."
+              : err.message || "Failed to parse schedule text.";
+          setTimetableModalStatus(msg, true);
+        } finally {
+          clearTimeout(timeoutId);
+          ttParseTextBtn.disabled = false;
+          ttParseTextBtn.textContent = origLabel;
+        }
+      });
+    }
+
+    if (timetableFileInput) {
       timetableFileInput.addEventListener("change", async () => {
         const rawFile = timetableFileInput.files && timetableFileInput.files[0];
         if (!rawFile) return;
 
-        const originalLabel = importTimetableBtn.textContent;
-        importTimetableBtn.disabled = true;
-        importTimetableBtn.textContent = "Importing...";
-        if (plannerStatusEl) {
-          plannerStatusEl.textContent = `Parsing ${rawFile.name} with Gemini AI...`;
+        const originalLabel = ttFileBtn ? ttFileBtn.textContent : "Choose PDF / Image";
+        if (ttFileBtn) {
+          ttFileBtn.disabled = true;
+          ttFileBtn.textContent = "Importing...";
         }
+        if (plannerStatusEl) {
+          plannerStatusEl.textContent = `Parsing ${rawFile.name}...`;
+        }
+        setTimetableModalStatus(`Parsing ${rawFile.name}...`, true);
 
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 50000);
@@ -1299,67 +1476,22 @@
           }
 
           const result = await res.json();
-          const importedSchedule = Array.isArray(result.schedule_items)
-            ? result.schedule_items
-            : Array.isArray(result.items)
-              ? result.items
-              : [];
-          const importedExams = Array.isArray(result.exams) ? result.exams : [];
-          const importedCount =
-            typeof result.count === "number"
-              ? result.count
-              : importedSchedule.length + importedExams.length;
-
-          if (!activeCategories.has("lecture")) {
-            activeCategories.add("lecture");
-            writeStorage(STORAGE_KEYS.categories, JSON.stringify(Array.from(activeCategories)));
-            const lecChip = document.querySelector('#weekly-legend .legend-chip[data-cat="lecture"]');
-            if (lecChip) lecChip.classList.add("active");
-          }
-
-          const seen = new Set(currentUserData.syncedIds || []);
-          for (const item of importedSchedule) {
-            if (!item || !item.id) continue;
-            seen.add(`sched:${item.id}`);
-            if (!currentUserData.schedule_items.some((x) => x.id === item.id)) {
-              currentUserData.schedule_items.push(item);
-            }
-          }
-          for (const ex of importedExams) {
-            if (!ex || !ex.id) continue;
-            seen.add(`dl:${ex.id}`);
-            if (!currentUserData.deadlines.some((x) => x.id === ex.id)) {
-              currentUserData.deadlines.push(ex);
-            }
-          }
-          currentUserData.syncedIds = Array.from(seen);
-
-          if (activeUserId) {
-            saveUserData(activeUserId, currentUserData);
-          }
-          customEntries = {
-            subjects: currentUserData.subjects,
-            topics: currentUserData.topics,
-            deadlines: currentUserData.deadlines,
-            scheduleItems: currentUserData.schedule_items
-          };
-          refreshAllViews();
-
-          if (plannerStatusEl) {
-            plannerStatusEl.textContent = `Imported ${importedCount} items from ${rawFile.name}`;
-          }
-          showToast(`✓ Imported ${importedCount} timetable items locally.`);
+          applyImportedTimetableResult(result, rawFile.name);
         } catch (err) {
+          const msg =
+            err.name === "AbortError"
+              ? "Import timed out. Try a smaller image or paste the schedule text."
+              : err.message || "Failed to import timetable.";
+          setTimetableModalStatus(msg, true);
           if (plannerStatusEl) {
-            plannerStatusEl.textContent =
-              err.name === "AbortError"
-                ? "Import timed out. Try a smaller or clearer image/PDF."
-                : err.message || "Failed to import timetable.";
+            plannerStatusEl.textContent = msg;
           }
         } finally {
           clearTimeout(timeoutId);
-          importTimetableBtn.disabled = false;
-          importTimetableBtn.textContent = originalLabel;
+          if (ttFileBtn) {
+            ttFileBtn.disabled = false;
+            ttFileBtn.textContent = originalLabel;
+          }
           timetableFileInput.value = "";
         }
       });
@@ -1409,7 +1541,6 @@
     }
 
     // Synced deadline checkbox delegation inside Weekly Grid
-    const weeklyGridEl = document.getElementById("weekly-grid");
     if (weeklyGridEl) {
       weeklyGridEl.addEventListener("change", (e) => {
         const cb = e.target.closest(".deadline-check");
@@ -3817,7 +3948,15 @@
       for (const dl of Array.isArray(data.deadlines) ? data.deadlines : []) {
         if (dl.id && !seen.has(`dl:${dl.id}`)) {
           seen.add(`dl:${dl.id}`);
-          if (!currentUserData.deadlines.some((x) => x.id === dl.id)) {
+          const dlTitle = String(dl.title || "").trim().toLowerCase();
+          const dlDue = dl.dueDate || dl.due_date || "";
+          const exists = currentUserData.deadlines.some(
+            (x) =>
+              x.id === dl.id ||
+              (String(x.title || "").trim().toLowerCase() === dlTitle &&
+                (x.dueDate || x.due_date || "") === dlDue)
+          );
+          if (!exists) {
             currentUserData.deadlines.push(dl);
             if (dl.completed) completedDeadlineIds.add(dl.id);
             changed = true;

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import io
 import json
 import os
 import re
@@ -21,6 +22,14 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
+
+try:
+    from pypdf import PdfReader
+
+    HAS_PYPDF = True
+except Exception:  # pragma: no cover - optional runtime fallback
+    PdfReader = None  # type: ignore[assignment]
+    HAS_PYPDF = False
 
 load_dotenv()
 
@@ -263,12 +272,92 @@ def _parse_gemini_json(text: str) -> Any:
     return json.loads(cleaned)
 
 
+def extract_pdf_text(file_bytes: bytes) -> str:
+    """Extract embedded text from a digital PDF using pypdf."""
+    if not HAS_PYPDF or PdfReader is None or not file_bytes:
+        return ""
+    try:
+        reader = PdfReader(io.BytesIO(file_bytes))
+        chunks: list[str] = []
+        for page in reader.pages:
+            page_text = page.extract_text() or ""
+            if page_text.strip():
+                chunks.append(page_text.strip())
+        return "\n".join(chunks).strip()
+    except Exception:
+        return ""
+
+
+def call_groq_json(
+    prompt: str,
+    file_bytes: bytes | None = None,
+    mime_type: str | None = None,
+) -> dict | list:
+    """Call Groq OpenAI-compatible chat completions endpoint with strict JSON output."""
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not groq_key:
+        raise RuntimeError("GROQ_API_KEY not set")
+
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {groq_key}",
+        "Content-Type": "application/json",
+    }
+    timeout = httpx.Timeout(20.0, connect=8.0)
+
+    if file_bytes and mime_type and mime_type.startswith("image/"):
+        b64 = base64.b64encode(file_bytes).decode("utf-8")
+        models_to_try = [("qwen/qwen3.8-27b", "none")]
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                ],
+            }
+        ]
+    elif file_bytes is not None:
+        raise RuntimeError("Groq only supports text or image inputs")
+    else:
+        models_to_try = [
+            ("qwen/qwen3.8-27b", "none"),
+            ("openai/gpt-oss-20b", "low"),
+        ]
+        messages = [{"role": "user", "content": prompt}]
+
+    last_error = "All Groq models failed"
+    for model_name, reasoning_effort in models_to_try:
+        body: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "response_format": {"type": "json_object"},
+            "reasoning_effort": reasoning_effort,
+        }
+        try:
+            resp = http_client.post(url, headers=headers, json=body, timeout=timeout)
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            last_error = f"Timeout/network error on {model_name}: {exc}"
+            continue
+
+        if resp.status_code == 404 or resp.status_code == 429 or resp.status_code >= 500:
+            last_error = f"HTTP {resp.status_code} on {model_name}: {resp.text[:140]}"
+            continue
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code} on {model_name}: {resp.text[:140]}")
+
+        content = resp.json()["choices"][0]["message"]["content"]
+        return _parse_gemini_json(content)
+
+    raise RuntimeError(last_error)
+
+
 def call_gemini_json(
     prompt: str,
     file_bytes: bytes | None = None,
     mime_type: str | None = None,
 ) -> dict | list:
-    """Call Gemini REST API across multiple Flash models with automatic fallback."""
+    """Call Gemini REST API across late-2026 Flash models with automatic fallback."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("GEMINI_API_KEY is missing")
@@ -291,22 +380,19 @@ def call_gemini_json(
 
     headers = {"Content-Type": "application/json"}
     params = {"key": api_key}
-    request_timeout = httpx.Timeout(35.0, connect=10.0)
+    request_timeout = httpx.Timeout(25.0, connect=8.0)
 
     models = [
+        "gemini-3.5-flash-lite",
         "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
-        "gemini-2.5-flash",
-        "gemini-2.0-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.6-flash",
     ]
 
-    all_404 = True
     last_error = "All Gemini models failed"
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         body: dict[str, Any] = {"contents": [{"parts": parts}]}
-        if model.startswith("gemini-2.5"):
-            body["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
         try:
             resp = http_client.post(
                 url,
@@ -316,61 +402,50 @@ def call_gemini_json(
                 timeout=request_timeout,
             )
         except (httpx.TimeoutException, httpx.RequestError) as exc:
-            all_404 = False
             last_error = f"Timeout/network error on {model}: {exc}"
             continue
-        if resp.status_code == 404:
-            last_error = f"HTTP 404: {resp.text[:140]}"
-            continue
-        all_404 = False
-        if resp.status_code in (429, 500, 502, 503, 504):
-            last_error = f"HTTP {resp.status_code}: {resp.text[:140]}"
+        if resp.status_code in (404, 429, 500, 502, 503, 504):
+            last_error = f"HTTP {resp.status_code} on {model}: {resp.text[:140]}"
             continue
         if resp.status_code >= 400:
-            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:140]}")
+            raise RuntimeError(f"HTTP {resp.status_code} on {model}: {resp.text[:140]}")
 
         data = resp.json()
         raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
         return _parse_gemini_json(raw_text)
 
-    if all_404:
-        models_resp = http_client.get(
-            "https://generativelanguage.googleapis.com/v1beta/models",
-            params=params,
-            timeout=10.0,
-        )
-        if models_resp.status_code == 200:
-            excluded = ("image", "tts", "audio", "embedding")
-            candidates = models_resp.json().get("models", [])
-            picked = next(
-                (
-                    m.get("name", "")
-                    for m in candidates
-                    if "generateContent" in m.get("supportedGenerationMethods", [])
-                    and "flash" in m.get("name", "").lower()
-                    and not any(x in m.get("name", "").lower() for x in excluded)
-                ),
-                None,
-            )
-            if picked:
-                fallback_url = f"https://generativelanguage.googleapis.com/v1beta/{picked}:generateContent"
-                fallback_body: dict[str, Any] = {"contents": [{"parts": parts}]}
-                if "gemini-2.5" in picked.lower():
-                    fallback_body["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
-                resp = http_client.post(
-                    fallback_url,
-                    params=params,
-                    headers=headers,
-                    json=fallback_body,
-                    timeout=request_timeout,
-                )
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:140]}")
-                data = resp.json()
-                raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-                return _parse_gemini_json(raw_text)
-
     raise RuntimeError(last_error)
+
+
+def call_ai_json(
+    prompt: str,
+    file_bytes: bytes | None = None,
+    mime_type: str | None = None,
+) -> tuple[dict | list, str]:
+    """Route AI JSON parsing through Groq and Gemini with explicit provider fallback."""
+    is_scanned_pdf = bool(file_bytes and mime_type == "application/pdf")
+
+    if is_scanned_pdf:
+        gemini_err = "not attempted"
+        try:
+            return call_gemini_json(prompt, file_bytes=file_bytes, mime_type=mime_type), "Gemini"
+        except Exception as exc:
+            gemini_err = f"{type(exc).__name__}: {exc}"
+        raise RuntimeError(f"Groq: PDF requires text or image | Gemini: {gemini_err}")
+
+    groq_err = "not attempted"
+    try:
+        return call_groq_json(prompt, file_bytes=file_bytes, mime_type=mime_type), "Groq"
+    except Exception as exc:
+        groq_err = f"{type(exc).__name__}: {exc}"
+
+    gemini_err = "not attempted"
+    try:
+        return call_gemini_json(prompt, file_bytes=file_bytes, mime_type=mime_type), "Gemini"
+    except Exception as exc:
+        gemini_err = f"{type(exc).__name__}: {exc}"
+
+    raise RuntimeError(f"Groq: {groq_err} | Gemini: {gemini_err}")
 
 
 # ---------------------------------------------------------------------------
@@ -378,12 +453,20 @@ def call_gemini_json(
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health_check() -> dict[str, Any]:
-    """Verify FastAPI service and optional Neon Postgres connectivity."""
-    if pool is None:
-        return {"status": "ok", "database": "unconfigured"}
-    with pool.connection() as conn:
-        conn.execute("SELECT 1")
-    return {"status": "ok", "database": "connected"}
+    """Verify FastAPI service, AI provider readiness, and optional Neon Postgres connectivity."""
+    db_status = "unconfigured"
+    if pool is not None:
+        with pool.connection() as conn:
+            conn.execute("SELECT 1")
+        db_status = "connected"
+    return {
+        "status": "ok",
+        "database": db_status,
+        "version": "ai-v3",
+        "has_groq_key": bool(os.environ.get("GROQ_API_KEY", "").strip()),
+        "has_gemini_key": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+        "has_pypdf": HAS_PYPDF,
+    }
 
 
 _cached_bot_username: str | None = None
@@ -660,15 +743,16 @@ def sync_scores(payload: SyncScoresIn) -> dict[str, Any]:
     if payload.raw_text and payload.raw_text.strip():
         prompt = (
             "Extract all academic subjects, topics, and test scores/percentages from the following messy webpage text. "
-            "Return ONLY a valid JSON array where each element has exact keys: "
-            '"subject" (string), "topic" (string), "score" (integer 0-100), and "days_to_exam" (integer >= 1, default 7). '
-            "If marks are a fraction like 18/25, convert to percentage 0-100. If no scores exist, return [].\n\n"
+            'Return ONLY a valid JSON object: {"scores": [{"subject": "...", "topic": "...", "score": 0, "days_to_exam": 7}]}. '
+            "score must be an integer 0-100 (convert fractions like 18/25 to percentage), days_to_exam >= 1 (default 7). "
+            "If no scores exist, return {\"scores\": []}.\n\n"
             f"WEBPAGE TEXT:\n{payload.raw_text.strip()[:15000]}"
         )
         try:
-            extracted = call_gemini_json(prompt)
-            if isinstance(extracted, list):
-                for entry in extracted:
+            extracted, _provider = call_ai_json(prompt)
+            raw_list = extracted.get("scores", []) if isinstance(extracted, dict) else extracted
+            if isinstance(raw_list, list):
+                for entry in raw_list:
                     if not isinstance(entry, dict):
                         continue
                     subj = str(entry.get("subject") or "").strip()
@@ -789,39 +873,161 @@ def send_telegram_reply(chat_id: int | None, text: str) -> None:
         pass
 
 
-def _basic_parse_telegram_deadline(text: str, today_ist: date) -> tuple[str, str | None, str]:
-    """Fallback regex/pipe parser when Gemini is unavailable or fails."""
-    default_due = (today_ist + timedelta(days=3)).isoformat()
-    due_date = default_due
-    subject_hint: str | None = None
-    title = text
+_MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
 
-    stripped = re.sub(r"^deadline\s*:\s*", "", text, flags=re.IGNORECASE).strip()
-    if "|" in stripped:
-        parts = [p.strip() for p in stripped.split("|") if p.strip()]
+_WEEKDAY_MAP = {
+    "monday": 0, "mon": 0,
+    "tuesday": 1, "tue": 1, "tues": 1,
+    "wednesday": 2, "wed": 2,
+    "thursday": 3, "thu": 3, "thur": 3, "thurs": 3,
+    "friday": 4, "fri": 4,
+    "saturday": 5, "sat": 5,
+    "sunday": 6, "sun": 6,
+}
+
+
+def _resolve_month_day(month: int, day: int, year_raw: str | None, today_ist: date) -> date | None:
+    """Resolve a month/day (with optional year) relative to today_ist."""
+    year = int(year_raw) if year_raw else today_ist.year
+    try:
+        candidate = date(year, month, day)
+    except ValueError:
+        return None
+    if not year_raw and (today_ist - candidate).days > 7:
+        try:
+            candidate = date(year + 1, month, day)
+        except ValueError:
+            return None
+    return candidate
+
+
+def _detect_subject_keyword(text: str) -> str:
+    """Infer a concise subject label from common academic keywords."""
+    low = text.lower()
+    if re.search(r"\b(math|maths|calc|calculus|algebra)\b", low):
+        return "Maths"
+    if re.search(r"\bchem(istry)?\b", low):
+        return "Chemistry"
+    if re.search(r"\bphys(ics)?\b", low):
+        return "Physics"
+    if re.search(r"\b(elec\w*|bee|bxe)\b", low):
+        return "Electrical"
+    if re.search(r"\b(dsa|c\s*prog\w*|python|cs)\b", low):
+        return "CS / Programming"
+    return "General"
+
+
+def smart_fallback_deadline(text: str, today_ist: date) -> dict[str, str]:
+    """Deterministic regex date and subject parser anchored to IST today."""
+    cleaned = re.sub(r"^deadline\s*:\s*", "", text, flags=re.IGNORECASE).strip()
+    pipe_subject: str | None = None
+    if "|" in cleaned:
+        parts = [p.strip() for p in cleaned.split("|") if p.strip()]
         if parts:
-            title = parts[0]
-        if len(parts) >= 2:
-            date_in_part = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", parts[1])
-            if date_in_part and len(parts) == 2:
-                due_date = date_in_part.group(1)
-            else:
-                subject_hint = parts[1]
-        if len(parts) >= 3:
-            date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", parts[2])
-            if date_match:
-                due_date = date_match.group(1)
-    else:
-        date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", stripped)
-        if date_match:
-            due_date = date_match.group(1)
-            cleaned_title = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", stripped).strip(" -|:,")
-            if cleaned_title:
-                title = cleaned_title
-        else:
-            title = stripped
+            cleaned = parts[0]
+        if len(parts) >= 2 and not re.search(r"\d{4}-\d{2}-\d{2}", parts[1]):
+            pipe_subject = parts[1]
 
-    return (title[:120] or "Telegram Task"), subject_hint, due_date
+    due_date_obj: date | None = None
+    low = text.lower()
+
+    # 1. Explicit ISO date: YYYY-MM-DD
+    iso_m = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text)
+    if iso_m:
+        try:
+            due_date_obj = date(int(iso_m.group(1)), int(iso_m.group(2)), int(iso_m.group(3)))
+        except ValueError:
+            due_date_obj = None
+
+    # 2. Day + Month (+ optional Year): "25th December", "25 Dec", "27th dec 2026"
+    if due_date_obj is None:
+        dm_m = re.search(
+            r"\b(\d{1,2})(?:st|nd|rd|th)?\s+"
+            r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+            r"sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+            r"(?:\s*,?\s*(\d{4}))?\b",
+            low,
+        )
+        if dm_m:
+            due_date_obj = _resolve_month_day(
+                _MONTH_MAP[dm_m.group(2)],
+                int(dm_m.group(1)),
+                dm_m.group(3),
+                today_ist,
+            )
+
+    # 3. Month + Day (+ optional Year): "Dec 25", "December 25th, 2026"
+    if due_date_obj is None:
+        md_m = re.search(
+            r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+            r"sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+"
+            r"(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b",
+            low,
+        )
+        if md_m:
+            due_date_obj = _resolve_month_day(
+                _MONTH_MAP[md_m.group(1)],
+                int(md_m.group(2)),
+                md_m.group(3),
+                today_ist,
+            )
+
+    # 4. Numeric DD/MM or DD-MM-YYYY
+    if due_date_obj is None:
+        num_m = re.search(r"\b(\d{1,2})[/\-](\d{1,2})(?:[/\-](\d{2,4}))?\b", text)
+        if num_m:
+            d_val = int(num_m.group(1))
+            m_val = int(num_m.group(2))
+            y_raw = num_m.group(3)
+            if y_raw and len(y_raw) == 2:
+                y_raw = f"20{y_raw}"
+            if 1 <= m_val <= 12 and 1 <= d_val <= 31:
+                due_date_obj = _resolve_month_day(m_val, d_val, y_raw, today_ist)
+
+    # 5. Relative keywords: day after tomorrow, tomorrow, today, next <weekday>
+    if due_date_obj is None:
+        if "day after tomorrow" in low:
+            due_date_obj = today_ist + timedelta(days=2)
+        elif "tomorrow" in low:
+            due_date_obj = today_ist + timedelta(days=1)
+        elif "today" in low:
+            due_date_obj = today_ist
+        else:
+            wd_m = re.search(
+                r"\b(?:next|this)\s+(monday|mon|tuesday|tues?|wednesday|wed|thursday|thu(?:r|rs)?|"
+                r"friday|fri|saturday|sat|sunday|sun)\b",
+                low,
+            )
+            if wd_m:
+                target_wd = _WEEKDAY_MAP[wd_m.group(1)]
+                delta = (target_wd - today_ist.weekday()) % 7
+                if delta == 0:
+                    delta = 7
+                due_date_obj = today_ist + timedelta(days=delta)
+
+    if due_date_obj is None:
+        due_date_obj = today_ist + timedelta(days=3)
+
+    subject = pipe_subject or _detect_subject_keyword(text)
+    title_clean = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", cleaned).strip(" -|:,")
+    return {
+        "title": (title_clean or "Telegram Task")[:120],
+        "subject": subject,
+        "due_date": due_date_obj.isoformat(),
+    }
 
 
 def _download_telegram_file(file_id: str) -> bytes:
@@ -1026,13 +1232,20 @@ def telegram_webhook(
             return {"ok": True}
 
     combined_text = text or caption
+    if file_bytes and mime_type == "application/pdf":
+        pdf_text = extract_pdf_text(file_bytes)
+        if len(pdf_text.strip()) >= 30:
+            combined_text = f"{combined_text}\n\n{pdf_text}".strip() if combined_text else pdf_text
+            file_bytes = None
+            mime_type = None
+
     if not file_bytes and not combined_text:
         return {"ok": True}
 
-    # 4. Call Gemini with unified schedule_items + exams schema
+    # 4. Call AI router (Groq / Gemini) with unified schedule_items + exams schema
     schedule_items: list[dict[str, Any]] = []
     exams: list[dict[str, Any]] = []
-    fallback_note: str | None = None
+    provider_label = "Groq"
 
     try:
         prompt = (
@@ -1044,33 +1257,31 @@ def telegram_webhook(
             "Use empty arrays [] for any category with no matches. Resolve relative dates using today's IST date."
         )
         if combined_text:
-            prompt += f"\n\nMESSAGE / CAPTION:\n{combined_text}"
+            prompt += f"\n\nMESSAGE / CAPTION / DOCUMENT TEXT:\n{combined_text[:15000]}"
 
-        parsed = call_gemini_json(prompt, file_bytes=file_bytes, mime_type=mime_type)
+        parsed, provider_label = call_ai_json(prompt, file_bytes=file_bytes, mime_type=mime_type)
         if isinstance(parsed, dict):
             if isinstance(parsed.get("schedule_items"), list):
                 schedule_items = parsed["schedule_items"]
             if isinstance(parsed.get("exams"), list):
                 exams = parsed["exams"]
-            # Handle legacy single-object shape if returned
             if not exams and parsed.get("title") and parsed.get("due_date"):
                 exams = [parsed]
     except Exception as e:
-        print("GEMINI ERROR:", repr(e))
+        print("AI PARSE ERROR:", repr(e))
         if not file_bytes and combined_text:
-            fb_title, fb_subj, fb_date = _basic_parse_telegram_deadline(combined_text, today_ist)
-            exams = [{"title": fb_title, "subject": fb_subj or "General", "due_date": fb_date}]
-            fallback_note = f"⚠️ Fallback ({type(e).__name__}: {str(e)[:80]})"
+            exams = [smart_fallback_deadline(combined_text, today_ist)]
+            provider_label = "Smart Date Parser (AI unavailable)"
         else:
             send_telegram_reply(
                 chat_id,
-                f"⚠️ Could not parse uploaded file ({type(e).__name__}: {str(e)[:80]})",
+                f"⚠️ Could not parse uploaded file ({str(e)[:120]})",
             )
             return {"ok": True}
 
-    db = get_pool()
     saved_classes = 0
     saved_exams: list[tuple[str, str, str]] = []
+    duplicate_exams: list[tuple[str, str]] = []
 
     with db.connection() as conn:
         for item in schedule_items:
@@ -1096,7 +1307,7 @@ def telegram_webhook(
                     f"{start_t}–{end_t}",
                     s_title[:80],
                     None,
-                    "Imported via Telegram",
+                    f"Imported via {provider_label}",
                     user_link_code,
                 ),
             )
@@ -1109,6 +1320,18 @@ def telegram_webhook(
             e_subj = str(ex.get("subject") or "").strip()
             e_date = str(ex.get("due_date") or "").strip()
             if not e_title or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", e_date):
+                continue
+
+            existing_dl = conn.execute(
+                """
+                SELECT id FROM study_deadlines
+                WHERE link_code = %s AND LOWER(title) = LOWER(%s) AND due_date = %s
+                LIMIT 1
+                """,
+                (user_link_code, e_title, e_date),
+            ).fetchone()
+            if existing_dl:
+                duplicate_exams.append((e_title, e_date))
                 continue
 
             subj_clean = "" if e_subj.lower() in {"general", "telegram"} else e_subj
@@ -1134,16 +1357,18 @@ def telegram_webhook(
 
         conn.commit()
 
-    if file_bytes or saved_classes > 0 or len(saved_exams) > 1:
-        summary = f"✅ Imported {saved_classes} classes and {len(saved_exams)} exams into StudyOS!"
-        if fallback_note:
-            summary = f"{summary}\n{fallback_note}"
+    if duplicate_exams and saved_classes == 0 and len(saved_exams) == 0:
+        dup_t, dup_d = duplicate_exams[0]
+        send_telegram_reply(chat_id, f"ℹ️ Already in StudyOS: {dup_t} ({dup_d})")
+    elif file_bytes or saved_classes > 0 or len(saved_exams) > 1:
+        summary = (
+            f"✅ Imported {saved_classes} classes and {len(saved_exams)} exams into StudyOS!\n"
+            f"_Parsed via {provider_label}_"
+        )
         send_telegram_reply(chat_id, summary)
     elif len(saved_exams) == 1:
         t, s, d = saved_exams[0]
-        reply_msg = f"✅ Saved to StudyOS:\n*{t}* ({s})\nDue: {d}"
-        if fallback_note:
-            reply_msg = f"{reply_msg}\n{fallback_note}"
+        reply_msg = f"✅ Saved to StudyOS:\n*{t}* ({s})\nDue: {d}\n_Parsed via {provider_label}_"
         send_telegram_reply(chat_id, reply_msg)
     else:
         send_telegram_reply(chat_id, "ℹ️ No classes or deadlines found in that message.")
@@ -1153,32 +1378,11 @@ def telegram_webhook(
 
 @app.post("/api/parse-timetable")
 @app.post("/api/import-timetable")
-async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
-    """Extract class/lecture schedule items and exams from an uploaded timetable PDF or image via Gemini."""
-    file_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(file_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Uploaded file exceeds 10 MB limit.")
-
-    mime_type = (file.content_type or "").strip().lower()
-    if not mime_type or mime_type == "application/octet-stream":
-        filename = (file.filename or "").lower()
-        if filename.endswith(".pdf"):
-            mime_type = "application/pdf"
-        elif filename.endswith(".png"):
-            mime_type = "image/png"
-        elif filename.endswith(".webp"):
-            mime_type = "image/webp"
-        elif filename.endswith((".jpg", ".jpeg")):
-            mime_type = "image/jpeg"
-
-    if mime_type not in ALLOWED_MIME_TYPES:
-        raise HTTPException(
-            status_code=415,
-            detail="Unsupported file type. Upload a PDF, PNG, JPG, or WEBP file.",
-        )
-
+async def parse_timetable(
+    request: Request,
+    file: UploadFile | None = File(default=None),
+) -> dict[str, Any]:
+    """Extract class/lecture schedule items and exams from a timetable PDF, image, or pasted text."""
     today_ist = datetime.now(IST).date()
     prompt = (
         f"Today: {today_ist.isoformat()} ({today_ist.strftime('%A')}). "
@@ -1188,8 +1392,52 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
         "Use [] if empty."
     )
 
+    file_bytes: bytes | None = None
+    mime_type: str | None = None
+    content_type_header = (request.headers.get("content-type") or "").lower()
+
+    if "application/json" in content_type_header:
+        body = await request.json()
+        pasted_text = str((body or {}).get("text") or "").strip()
+        if not pasted_text:
+            raise HTTPException(status_code=400, detail="Schedule text is empty.")
+        prompt += f"\n\nSCHEDULE TEXT:\n{pasted_text[:15000]}"
+    else:
+        if file is None:
+            raise HTTPException(status_code=400, detail="No timetable file or text provided.")
+        file_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+        if not file_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        if len(file_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds 10 MB limit.")
+
+        mime_type = (file.content_type or "").strip().lower()
+        if not mime_type or mime_type == "application/octet-stream":
+            filename = (file.filename or "").lower()
+            if filename.endswith(".pdf"):
+                mime_type = "application/pdf"
+            elif filename.endswith(".png"):
+                mime_type = "image/png"
+            elif filename.endswith(".webp"):
+                mime_type = "image/webp"
+            elif filename.endswith((".jpg", ".jpeg")):
+                mime_type = "image/jpeg"
+
+        if mime_type not in ALLOWED_MIME_TYPES:
+            raise HTTPException(
+                status_code=415,
+                detail="Unsupported file type. Upload a PDF, PNG, JPG, or WEBP file.",
+            )
+
+        if mime_type == "application/pdf":
+            pdf_text = extract_pdf_text(file_bytes)
+            if len(pdf_text.strip()) >= 30:
+                prompt += f"\n\nPDF TEXT:\n{pdf_text[:15000]}"
+                file_bytes = None
+                mime_type = None
+
     try:
-        extracted = call_gemini_json(
+        extracted, provider_used = call_ai_json(
             prompt,
             file_bytes=file_bytes,
             mime_type=mime_type,
@@ -1199,7 +1447,7 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(
             status_code=502,
-            detail=f"Gemini timetable parsing failed: {exc}",
+            detail=f"AI timetable parsing failed ({exc})",
         ) from exc
 
     if isinstance(extracted, list):
@@ -1236,7 +1484,7 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
                 "time_label": time_label,
                 "title": title[:80],
                 "subject_id": None,
-                "meta": "Imported via Gemini",
+                "meta": f"Imported via {provider_used}",
             }
         )
 
@@ -1300,6 +1548,7 @@ async def parse_timetable(file: UploadFile = File(...)) -> dict[str, Any]:
 
     return {
         "status": "imported",
+        "provider": provider_used,
         "count": len(imported_items) + len(imported_exams),
         "items": imported_items,
         "schedule_items": imported_items,

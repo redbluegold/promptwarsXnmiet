@@ -3011,3 +3011,38 @@ body {
   font-weight: 600;
   color: var(--dot-green);
 }
+
+.sched-code-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.deadline-delete-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-meta);
+  font-size: 0.85rem;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  border-radius: 3px;
+  transition: color var(--transition), background-color var(--transition);
+}
+
+.deadline-delete-btn:hover {
+  color: var(--dot-red);
+  background: rgba(248, 113, 113, 0.12);
+}
+
+.tt-paste-area {
+  resize: vertical;
+  min-height: 96px;
+  font-family: var(--font-sans);
+  line-height: 1.45;
+}
+
+.tt-paste-actions {
+  display: flex;
+  justify-content: flex-end;
+}

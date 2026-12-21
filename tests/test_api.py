@@ -100,6 +100,16 @@ class _FakeConn:
             return _FakeResult(self.store["telegram_links"])
 
         if "FROM STUDY_DEADLINES" in q and q.startswith("SELECT"):
+            if "LOWER(TITLE)" in q and len(params) == 3:
+                code, title_val, due_val = str(params[0]), str(params[1]).lower(), str(params[2])
+                matches = [
+                    d
+                    for d in self.store["deadlines"]
+                    if d.get("link_code") == code
+                    and str(d.get("title", "")).lower() == title_val
+                    and str(d.get("due_date", "")) == due_val
+                ]
+                return _FakeResult(matches[:1])
             if "WHERE LINK_CODE" in q and params:
                 code = str(params[0])
                 return _FakeResult([d for d in self.store["deadlines"] if d.get("link_code") == code])
@@ -198,13 +208,20 @@ def test_health_unconfigured_and_connected(monkeypatch):
     monkeypatch.setattr(app_module, "pool", None)
     resp = client.get("/api/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "database": "unconfigured"}
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["database"] == "unconfigured"
+    assert body["version"] == "ai-v3"
+    assert set(["has_groq_key", "has_gemini_key", "has_pypdf"]).issubset(body.keys())
 
     fake_pool = _FakePool()
     monkeypatch.setattr(app_module, "pool", fake_pool)
     resp = client.get("/api/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "database": "connected"}
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["database"] == "connected"
+    assert body["version"] == "ai-v3"
     assert resp.headers["x-content-type-options"] == "nosniff"
 
 
@@ -287,17 +304,20 @@ def test_telegram_start_and_gemini_deadline(monkeypatch):
 
     monkeypatch.setattr(
         app_module,
-        "call_gemini_json",
-        lambda *_args, **_kwargs: {
-            "schedule_items": [],
-            "exams": [
-                {
-                    "title": "Electrical Class Test",
-                    "subject": "Electrical Engineering",
-                    "due_date": "2026-12-18",
-                }
-            ],
-        },
+        "call_ai_json",
+        lambda *_args, **_kwargs: (
+            {
+                "schedule_items": [],
+                "exams": [
+                    {
+                        "title": "Electrical Class Test",
+                        "subject": "Electrical Engineering",
+                        "due_date": "2026-12-18",
+                    }
+                ],
+            },
+            "Groq",
+        ),
     )
 
     # Unlinked chat must not save deadlines
@@ -337,6 +357,19 @@ def test_telegram_start_and_gemini_deadline(monkeypatch):
     assert fake_pool.store["deadlines"][0]["title"] == "Electrical Class Test"
     assert fake_pool.store["deadlines"][0]["link_code"] == "STUDY-9999"
 
+    # Duplicate submission does not insert a second row
+    dup_resp = client.post(
+        "/api/telegram",
+        json={
+            "message": {
+                "chat": {"id": 123},
+                "text": "electrical mam is going to conduct a class test on 18th december",
+            }
+        },
+    )
+    assert dup_resp.status_code == 200
+    assert len(fake_pool.store["deadlines"]) == 1
+
     # Scoped /api/state checks
     assert client.get("/api/state").json()["deadlines"] == []
     assert client.get("/api/state?code=OTHER-0000").json()["linked"] is False
@@ -362,3 +395,43 @@ def test_parse_timetable_rejects_unsupported_and_empty_files():
         files={"file": ("script.txt", b"hello", "text/plain")},
     )
     assert bad_type.status_code == 415
+
+
+def test_smart_fallback_deadline_dates_and_subjects():
+    anchor = app_module.date(2026, 12, 21)
+    res1 = app_module.smart_fallback_deadline("Maths quiz on 25th Dec", anchor)
+    assert res1["due_date"] == "2026-12-25"
+    assert res1["subject"] == "Maths"
+
+    res2 = app_module.smart_fallback_deadline("BEE lab submission tomorrow", anchor)
+    assert res2["due_date"] == "2026-12-22"
+    assert res2["subject"] == "Electrical"
+
+
+def test_parse_timetable_accepts_pasted_text(monkeypatch):
+    monkeypatch.setattr(app_module, "pool", None)
+    monkeypatch.setattr(
+        app_module,
+        "call_ai_json",
+        lambda *_args, **_kwargs: (
+            {
+                "schedule_items": [
+                    {
+                        "title": "Maths",
+                        "day": "Monday",
+                        "start_time": "09:00",
+                        "end_time": "10:00",
+                    }
+                ],
+                "exams": [],
+            },
+            "Groq",
+        ),
+    )
+
+    resp = client.post("/api/parse-timetable", json={"text": "Mon 9:00-10:00 Maths"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["provider"] == "Groq"
+    assert body["count"] == 1
+    assert body["schedule_items"][0]["title"] == "Maths"
