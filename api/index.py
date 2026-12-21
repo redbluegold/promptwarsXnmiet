@@ -122,6 +122,18 @@ CREATE TABLE IF NOT EXISTS study_attendance (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS confidence_logs (
+    id BIGSERIAL PRIMARY KEY,
+    link_code TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    confidence INT NOT NULL,
+    note TEXT,
+    source TEXT DEFAULT 'telegram',
+    synced BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS link_code TEXT;
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS item_type TEXT DEFAULT 'task';
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS start_time TEXT;
@@ -318,15 +330,22 @@ def _parse_gemini_json(text: str) -> Any:
     return json.loads(cleaned)
 
 
-def extract_pdf_text(file_bytes: bytes) -> str:
-    """Extract embedded text from a digital PDF using pypdf."""
+def extract_pdf_text(file_bytes: bytes, layout: bool = False) -> str:
+    """Extract embedded text from a digital PDF using pypdf (with layout mode fallback)."""
     if not HAS_PYPDF or PdfReader is None or not file_bytes:
         return ""
     try:
         reader = PdfReader(io.BytesIO(file_bytes))
         chunks: list[str] = []
         for page in reader.pages:
-            page_text = page.extract_text() or ""
+            page_text = ""
+            if layout:
+                try:
+                    page_text = page.extract_text(extraction_mode="layout") or ""
+                except Exception:
+                    page_text = ""
+            if not page_text.strip():
+                page_text = page.extract_text() or ""
             if page_text.strip():
                 chunks.append(page_text.strip())
         return "\n".join(chunks).strip()
@@ -610,6 +629,11 @@ def get_state(code: str = "") -> dict[str, Any]:
             "SELECT subject, attended, total, percentage FROM study_attendance WHERE link_code = %s ORDER BY subject ASC",
             (clean_code,),
         ).fetchall()
+        confidence_logs = conn.execute(
+            "SELECT id, subject, topic, confidence, note, source, created_at::text AS created_at "
+            "FROM confidence_logs WHERE link_code = %s ORDER BY id DESC LIMIT 30",
+            (clean_code,),
+        ).fetchall()
         pref_rows = conn.execute("SELECT key, value FROM study_preferences").fetchall()
 
     pending_conflicts = [
@@ -625,6 +649,7 @@ def get_state(code: str = "") -> dict[str, Any]:
         "schedule_items": schedule_items,
         "scheduleItems": schedule_items,
         "attendance": attendance,
+        "confidence_logs": confidence_logs,
         "pending_conflicts": pending_conflicts,
         "preferences": preferences,
     }
@@ -684,6 +709,7 @@ def reset_all_data(payload: dict[str, Any] | None = Body(default=None)) -> dict[
                 (clean_code,),
             )
             conn.execute("DELETE FROM user_context_snapshots WHERE link_code = %s", (clean_code,))
+            conn.execute("DELETE FROM confidence_logs WHERE link_code = %s", (clean_code,))
             conn.execute("DELETE FROM study_attendance WHERE link_code = %s", (clean_code,))
             conn.execute("DELETE FROM study_deadlines WHERE link_code = %s", (clean_code,))
             conn.execute("DELETE FROM study_schedule_items WHERE link_code = %s", (clean_code,))
@@ -691,6 +717,7 @@ def reset_all_data(payload: dict[str, Any] | None = Body(default=None)) -> dict[
         else:
             conn.execute("DELETE FROM telegram_chat_history")
             conn.execute("DELETE FROM user_context_snapshots")
+            conn.execute("DELETE FROM confidence_logs")
             conn.execute("DELETE FROM study_attendance")
             conn.execute("DELETE FROM study_deadlines")
             conn.execute("DELETE FROM study_schedule_items")
@@ -1364,7 +1391,7 @@ STUDYOS_ACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "action": {"type": "string", "enum": ["create", "update", "cancel", "delete", "query"]},
+        "action": {"type": "string", "enum": ["create", "update", "cancel", "delete", "query", "log_confidence"]},
         "target_id": {"type": ["string", "null"]},
         "title": {"type": ["string", "null"]},
         "subject": {"type": ["string", "null"]},
@@ -1373,6 +1400,8 @@ STUDYOS_ACTION_SCHEMA: dict[str, Any] = {
         "start_time": {"type": ["string", "null"]},
         "end_time": {"type": ["string", "null"]},
         "has_explicit_time": {"type": "boolean"},
+        "confidence": {"type": ["integer", "null"]},
+        "note": {"type": ["string", "null"]},
         "inferred_from": {"type": ["string", "null"]},
         "needs_clarification": {"type": "boolean"},
         "clarification_options": {
@@ -1426,7 +1455,7 @@ STUDYOS_ACTION_SCHEMA: dict[str, Any] = {
     },
     "required": [
         "action", "target_id", "title", "subject", "item_type", "date",
-        "start_time", "end_time", "has_explicit_time", "inferred_from",
+        "start_time", "end_time", "has_explicit_time", "confidence", "note", "inferred_from",
         "needs_clarification", "clarification_options", "reply_text",
         "schedule_items", "exams",
     ],
@@ -1547,6 +1576,7 @@ def telegram_webhook(
         cb_msg_id = cb_msg.get("message_id")
 
         slot_m = re.fullmatch(r"slot:([^:]+):(\d{2}:\d{2}):(\d{2}:\d{2})", cb_data)
+        fix_m = re.fullmatch(r"fixgap:(\d+)", cb_data)
         if slot_m and cb_chat_id is not None:
             item_id, s_time, e_time = slot_m.groups()
             db = get_pool()
@@ -1573,6 +1603,72 @@ def telegram_webhook(
                     cb_chat_id,
                     cb_msg_id,
                     f"✅ Confirmed *{updated_row['title']}* on *{updated_row['due_date']}* at `{s_time}–{e_time}`.",
+                )
+        elif fix_m and cb_chat_id is not None:
+            log_id = int(fix_m.group(1))
+            db = get_pool()
+            now_ist_cb = datetime.now(IST)
+            today_iso = now_ist_cb.date().isoformat()
+            scheduled_info = None
+            with db.connection() as conn:
+                link_row = conn.execute(
+                    "SELECT link_code FROM telegram_links WHERE chat_id = %s",
+                    (cb_chat_id,),
+                ).fetchone()
+                if link_row:
+                    l_code = link_row["link_code"]
+                    log_row = conn.execute(
+                        "SELECT subject, topic FROM confidence_logs WHERE id = %s AND link_code = %s",
+                        (log_id, l_code),
+                    ).fetchone()
+                    if log_row:
+                        snap = conn.execute(
+                            "SELECT college_hours FROM user_context_snapshots WHERE link_code = %s LIMIT 1",
+                            (l_code,),
+                        ).fetchone()
+                        c_end = ((snap or {}).get("college_hours") or {}).get("end") or "16:00"
+                        c_end_m = _hhmm_to_mins(c_end) or (16 * 60)
+                        now_m = now_ist_cb.hour * 60 + now_ist_cb.minute + 15
+                        start_m = max(c_end_m + 30, now_m, 17 * 60)
+                        start_m = min(start_m, 22 * 60)
+                        end_m = start_m + 30
+                        s_t = f"{start_m // 60:02d}:{start_m % 60:02d}"
+                        e_t = f"{end_m // 60:02d}:{end_m % 60:02d}"
+                        study_title = f"Fix Gap: {log_row['topic']}"[:120]
+                        conn.execute(
+                            """
+                            INSERT INTO study_deadlines (
+                                id, title, subject_id, due_date, time_label, type, weight, completed, link_code,
+                                item_type, start_time, end_time, has_explicit_time, source_type
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                f"dl_fix_{uuid4().hex[:8]}",
+                                study_title,
+                                None,
+                                today_iso,
+                                f"{s_t}–{e_t}",
+                                "STUDY",
+                                log_row["subject"],
+                                False,
+                                l_code,
+                                "event",
+                                s_t,
+                                e_t,
+                                True,
+                                "confidence_fix",
+                            ),
+                        )
+                        conn.commit()
+                        scheduled_info = (log_row["topic"], log_row["subject"], today_iso, s_t, e_t)
+            _answer_callback_query(cb_id, "Scheduled 30m study fix!")
+            if scheduled_info:
+                tp, sb, dt, st, et = scheduled_info
+                _edit_telegram_message(
+                    cb_chat_id,
+                    cb_msg_id,
+                    f"✅ Scheduled 30m fix tonight for *{tp}* ({sb}) on *{dt}* at `{st}–{et}`.",
                 )
         else:
             _answer_callback_query(cb_id, "Done")
@@ -1763,7 +1859,10 @@ def telegram_webhook(
             "   - If NO matching block exists, set start_time=null, end_time=null, has_explicit_time=false (inherits college_hours).\n"
             "4. Untimed tasks default to 23:59 (has_explicit_time=false) unless tied to a class.\n"
             "5. Choose action carefully: 'create' (new single item or bulk schedule_items/exams), 'update' (reschedule/change time of an existing upcoming_items entry by target_id), "
-            "'cancel' (cancel an occurrence by target_id on date), 'delete' (remove by target_id), or 'query' (answer schedule questions in reply_text without DB writes).\n"
+            "'cancel' (cancel an occurrence by target_id on date), 'delete' (remove by target_id), 'query' (answer schedule questions in reply_text without DB writes), "
+            "or 'log_confidence' (when user expresses confusion, difficulty, or confidence about a lecture/topic, e.g. 'didn't understand three-phase AC in today's lecture' or 'nailed matrices').\n"
+            "6. For action='log_confidence', infer subject (check weekly_timetable for today's classes if user says 'today's lecture' or 'last class'), topic (in title), "
+            "confidence (integer 1=totally lost, 2=shaky, 3=okay, 4=good, 5=solid), and short note.\n"
             "Return ONLY a valid JSON matching the schema."
         )
         if combined_text:
@@ -1818,6 +1917,49 @@ def telegram_webhook(
     target_id = (parsed_obj or {}).get("target_id")
 
     with db.connection() as conn:
+        # Handle natural-language confidence logging
+        if action == "log_confidence":
+            conf_subj = str((parsed_obj or {}).get("subject") or "General").strip()
+            conf_topic = str((parsed_obj or {}).get("title") or combined_text or "Topic").strip()[:120]
+            try:
+                conf_val = max(1, min(5, int((parsed_obj or {}).get("confidence") or 2)))
+            except (TypeError, ValueError):
+                conf_val = 2
+            conf_note = str((parsed_obj or {}).get("note") or combined_text or "").strip()[:300]
+
+            log_row = conn.execute(
+                """
+                INSERT INTO confidence_logs (link_code, subject, topic, confidence, note, source)
+                VALUES (%s, %s, %s, %s, %s, 'telegram')
+                RETURNING id
+                """,
+                (user_link_code, conf_subj, conf_topic, conf_val, conf_note),
+            ).fetchone()
+            log_id = log_row["id"] if log_row else None
+
+            if conf_val <= 2:
+                bot_reply_text = (
+                    f"📌 Logged low confidence ({conf_val}/5) for *{conf_topic}* ({conf_subj}). Flagged in your Gap Finder."
+                )
+                if log_id is not None:
+                    clarification_markup = {
+                        "inline_keyboard": [
+                            [
+                                {
+                                    "text": "Schedule 30m Fix Tonight",
+                                    "callback_data": f"fixgap:{log_id}",
+                                }
+                            ]
+                        ]
+                    }
+            else:
+                bot_reply_text = f"✅ Logged confidence ({conf_val}/5) for *{conf_topic}* ({conf_subj})."
+
+            _save_chat_turn(conn, chat_id, combined_text, bot_reply_text)
+            conn.commit()
+            send_telegram_reply(chat_id, bot_reply_text, reply_markup=clarification_markup)
+            return {"ok": True}
+
         # Handle query without modifying DB
         if action == "query" and not schedule_items and not exams:
             bot_reply_text = str((parsed_obj or {}).get("reply_text") or "📅 Nothing matching found in your schedule.")
@@ -2760,3 +2902,499 @@ async def omni_parse(
         "provider": provider_used,
         "summary": summary,
     }
+
+
+GAP_ANALYSIS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "subjects": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "code": {"type": "string"},
+                    "average_score": {"type": "number"},
+                },
+                "required": ["id", "name", "code", "average_score"],
+            },
+        },
+        "topics": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "id": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "unit": {"type": "string"},
+                    "name": {"type": "string"},
+                    "mastery": {"type": "integer"},
+                    "status": {"type": "string", "enum": ["critical", "weak", "moderate", "strong"]},
+                    "gap_reason": {"type": "string"},
+                    "estimated_hours": {"type": "number"},
+                    "prerequisites": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": [
+                    "id", "subject", "unit", "name", "mastery",
+                    "status", "gap_reason", "estimated_hours", "prerequisites",
+                ],
+            },
+        },
+        "edges": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "from_topic": {"type": "string"},
+                    "to_topic": {"type": "string"},
+                    "relation": {"type": "string", "enum": ["prerequisite", "builds_on"]},
+                },
+                "required": ["from_topic", "to_topic", "relation"],
+            },
+        },
+    },
+    "required": ["subjects", "topics", "edges"],
+}
+
+
+def _extract_upload_or_b64(
+    upload_obj: Any,
+    b64_str: str | None = None,
+    mime_hint: str | None = None,
+) -> tuple[bytes | None, str | None, str]:
+    """Read uploaded file or base64 image; if digital PDF, return extracted layout text."""
+    file_bytes: bytes | None = None
+    mime_type: str | None = None
+    extracted_text = ""
+
+    if upload_obj is not None and hasattr(upload_obj, "read"):
+        import asyncio
+        # caller reads asynchronously before passing bytes if needed
+        pass
+
+    if b64_str:
+        raw_b64 = b64_str.strip()
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            hdr, raw_b64 = raw_b64.split(",", 1)
+            mime_type = hdr.split(";")[0].replace("data:", "").strip() or "image/jpeg"
+        else:
+            mime_type = (mime_hint or "image/jpeg").strip().lower()
+        file_bytes = base64.b64decode(raw_b64)
+        if mime_type == "application/pdf":
+            pdf_t = extract_pdf_text(file_bytes, layout=True)
+            if len(pdf_t.strip()) >= 30:
+                extracted_text = pdf_t
+                file_bytes = None
+                mime_type = None
+
+    return file_bytes, mime_type, extracted_text
+
+
+@app.post("/api/analyze-gaps")
+async def analyze_gaps(request: Request) -> dict[str, Any]:
+    """Analyze uploaded or pasted grades and/or syllabus into subjects, topics, and prerequisite edges."""
+    content_type_header = (request.headers.get("content-type") or "").lower()
+    grades_text = ""
+    syllabus_text = ""
+    existing_topics: list[Any] = []
+    image_bytes: bytes | None = None
+    image_mime: str | None = None
+
+    async def _read_upload(up: Any) -> tuple[bytes | None, str | None, str]:
+        if up is None or not hasattr(up, "read"):
+            return None, None, ""
+        fb = await up.read(MAX_UPLOAD_BYTES + 1)
+        if not fb:
+            return None, None, ""
+        if len(fb) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds 10 MB limit.")
+        mt = (getattr(up, "content_type", None) or "").strip().lower()
+        fname = (getattr(up, "filename", None) or "").lower()
+        if not mt or mt == "application/octet-stream":
+            if fname.endswith(".pdf"):
+                mt = "application/pdf"
+            elif fname.endswith(".png"):
+                mt = "image/png"
+            elif fname.endswith(".webp"):
+                mt = "image/webp"
+            else:
+                mt = "image/jpeg"
+        if mt == "application/pdf":
+            txt = extract_pdf_text(fb, layout=True)
+            if len(txt.strip()) >= 30:
+                return None, None, txt
+        return fb, mt, ""
+
+    if "application/json" in content_type_header:
+        body = await request.json()
+        body = body if isinstance(body, dict) else {}
+        grades_text = str(body.get("grades_text") or "").strip()
+        syllabus_text = str(body.get("syllabus_text") or "").strip()
+        existing_topics = body.get("existing_topics") if isinstance(body.get("existing_topics"), list) else []
+        for b64_key, mime_key, label in [
+            ("grades_image_base64", "grades_mime_type", "GRADES"),
+            ("syllabus_image_base64", "syllabus_mime_type", "SYLLABUS"),
+        ]:
+            if body.get(b64_key):
+                fb, mt, txt = _extract_upload_or_b64(None, body.get(b64_key), body.get(mime_key))
+                if txt:
+                    if label == "GRADES":
+                        grades_text = f"{grades_text}\n{txt}".strip()
+                    else:
+                        syllabus_text = f"{syllabus_text}\n{txt}".strip()
+                elif fb and image_bytes is None:
+                    image_bytes, image_mime = fb, mt
+    else:
+        form = await request.form()
+        grades_text = str(form.get("grades_text") or "").strip()
+        syllabus_text = str(form.get("syllabus_text") or "").strip()
+        raw_existing = form.get("existing_topics_json")
+        if raw_existing:
+            try:
+                parsed_ex = json.loads(str(raw_existing))
+                if isinstance(parsed_ex, list):
+                    existing_topics = parsed_ex
+            except Exception:
+                pass
+        g_fb, g_mt, g_txt = await _read_upload(form.get("grades_file"))
+        s_fb, s_mt, s_txt = await _read_upload(form.get("syllabus_file"))
+        if g_txt:
+            grades_text = f"{grades_text}\n{g_txt}".strip()
+        if s_txt:
+            syllabus_text = f"{syllabus_text}\n{s_txt}".strip()
+        if g_fb:
+            image_bytes, image_mime = g_fb, g_mt
+        elif s_fb:
+            image_bytes, image_mime = s_fb, s_mt
+
+    if not grades_text and not syllabus_text and not image_bytes:
+        raise HTTPException(status_code=400, detail="Provide grades, syllabus, or a file to analyze.")
+
+    prompt = (
+        "You are StudyOS Academic Gap Analyzer. Analyze the provided test grades/scores and/or subject syllabus "
+        "and return ONLY a valid JSON object matching the schema:\n"
+        '{"subjects": [{"id": "subj_...", "name": "...", "code": "...", "average_score": 65}], '
+        '"topics": [{"id": "topic_...", "subject": "...", "unit": "Unit 1", "name": "...", "mastery": 50, '
+        '"status": "critical|weak|moderate|strong", "gap_reason": "...", "estimated_hours": 2.0, "prerequisites": ["..."]}], '
+        '"edges": [{"from_topic": "...", "to_topic": "...", "relation": "prerequisite|builds_on"}]}.\n'
+        "RULES:\n"
+        "1. status: critical (<45), weak (45-64), moderate (65-74), strong (75+).\n"
+        "2. If ONLY a syllabus is provided (no grades), initialize topics at mastery=50 (moderate) with gap_reason='Baseline from syllabus'.\n"
+        "3. If ONLY grades are provided, map scores onto EXISTING TOPICS if provided.\n"
+        "4. If grades are given only at unit/subject level (e.g. 'Unit 3: 35%'), propagate that score to matching syllabus subtopics and set gap_reason='Inferred from Unit 3 score'.\n"
+        "5. Build realistic prerequisite edges between foundational and advanced topics."
+    )
+    if existing_topics:
+        prompt += f"\n\nEXISTING TOPICS:\n{json.dumps(existing_topics[:60], ensure_ascii=False)}"
+    if grades_text:
+        prompt += f"\n\nTEST GRADES / SCORES:\n{grades_text[:10000]}"
+    if syllabus_text:
+        prompt += f"\n\nSYLLABUS:\n{syllabus_text[:10000]}"
+
+    try:
+        parsed, provider_used = call_ai_json(
+            prompt,
+            file_bytes=image_bytes,
+            mime_type=image_mime,
+            response_schema=GAP_ANALYSIS_SCHEMA if not image_bytes else None,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gap analysis failed ({exc})") from exc
+
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=502, detail="Unexpected Gap Analysis AI format.")
+
+    return {
+        "subjects": parsed.get("subjects") or [],
+        "topics": parsed.get("topics") or [],
+        "edges": parsed.get("edges") or [],
+        "provider": provider_used,
+    }
+
+
+PREP_PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "prep_blocks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "date": {"type": "string"},
+                    "start_time": {"type": "string"},
+                    "end_time": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "topic": {"type": "string"},
+                    "focus_type": {"type": "string", "enum": ["learn", "repair_gap", "practice", "revision"]},
+                    "priority": {"type": "integer"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["date", "start_time", "end_time", "subject", "topic", "focus_type", "priority", "reason"],
+            },
+        },
+        "summary": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "total_hours": {"type": "number"},
+                "gaps_targeted": {"type": "integer"},
+                "unscheduled_warnings": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["total_hours", "gaps_targeted", "unscheduled_warnings"],
+        },
+    },
+    "required": ["prep_blocks", "summary"],
+}
+
+
+def _fallback_prep_plan(
+    exams: list[dict[str, Any]],
+    topics: list[dict[str, Any]],
+    free_windows: list[dict[str, Any]],
+    reserve_final_24h: bool,
+) -> dict[str, Any]:
+    """Deterministic prerequisite-and-leverage-first prep scheduler fallback."""
+    sorted_topics = sorted(
+        topics or [{"name": "Core Revision", "subject": "General", "mastery": 50, "leverageScore": 50}],
+        key=lambda t: (-float(t.get("leverageScore") or (100 - float(t.get("mastery") or 50))), float(t.get("mastery") or 50)),
+    )
+    blocks: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    total_mins = 0
+    gaps_targeted = sum(1 for t in sorted_topics if float(t.get("mastery") or 50) < 65)
+
+    exam_dates = {str(ex.get("due_date") or ex.get("date") or ""): ex for ex in exams}
+    t_idx = 0
+
+    for win in free_windows:
+        if t_idx >= len(sorted_topics) * 2:
+            break
+        w_date = str(win.get("date") or "")
+        s_m = _hhmm_to_mins(win.get("start_time"))
+        e_m = _hhmm_to_mins(win.get("end_time"))
+        if not w_date or s_m is None or e_m is None or e_m - s_m < 45:
+            continue
+
+        # Check if within final 24h before an exam
+        is_final_24h = False
+        if reserve_final_24h:
+            try:
+                cur_d = date.fromisoformat(w_date)
+                next_d = (cur_d + timedelta(days=1)).isoformat()
+                if next_d in exam_dates or w_date in exam_dates:
+                    is_final_24h = True
+            except ValueError:
+                pass
+
+        topic = sorted_topics[t_idx % len(sorted_topics)]
+        t_idx += 1
+        mastery = float(topic.get("mastery") or topic.get("score") or 50)
+        slot_dur = 90 if (mastery < 50 and e_m - s_m >= 90) else 60
+        end_slot = min(e_m, s_m + slot_dur)
+        focus = "revision" if is_final_24h else ("repair_gap" if mastery < 50 else ("practice" if mastery < 75 else "revision"))
+
+        blocks.append(
+            {
+                "date": w_date,
+                "start_time": f"{s_m // 60:02d}:{s_m % 60:02d}",
+                "end_time": f"{end_slot // 60:02d}:{end_slot % 60:02d}",
+                "subject": str(topic.get("subject") or "General"),
+                "topic": str(topic.get("name") or "Topic"),
+                "focus_type": focus,
+                "priority": 1 if mastery < 50 else 2,
+                "reason": "Final 24h active recall" if is_final_24h else f"Leverage {topic.get('leverageScore', 50)} ({int(mastery)}% mastery)",
+            }
+        )
+        total_mins += end_slot - s_m
+
+    if not blocks:
+        warnings.append("No open free windows found before exam dates.")
+
+    return {
+        "prep_blocks": blocks,
+        "summary": {
+            "total_hours": round(total_mins / 60.0, 1),
+            "gaps_targeted": gaps_targeted,
+            "unscheduled_warnings": warnings,
+        },
+        "provider": "Deterministic Scheduler",
+    }
+
+
+@app.post("/api/generate-prep-plan")
+def generate_prep_plan(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Generate a multi-day prerequisite-aware exam preparation schedule."""
+    exams = payload.get("exams") if isinstance(payload.get("exams"), list) else []
+    topics = payload.get("topics") if isinstance(payload.get("topics"), list) else []
+    free_windows = payload.get("free_windows") if isinstance(payload.get("free_windows"), list) else []
+    syllabus_text = str(payload.get("syllabus_text") or "").strip()
+    daily_cap_weekday = float(payload.get("daily_cap_weekday") or 3)
+    daily_cap_weekend = float(payload.get("daily_cap_weekend") or 6)
+    reserve_final_24h = payload.get("reserve_final_24h", True) is not False
+    today_ist = str(payload.get("today_ist") or datetime.now(IST).date().isoformat())
+
+    prompt = (
+        f"Today's IST date: {today_ist}. Return ONLY a valid JSON object matching the PREP_PLAN schema.\n"
+        f"EXAMS: {json.dumps(exams[:12], ensure_ascii=False)}\n"
+        f"TOPICS (ranked with mastery, prerequisites, leverageScore, downstreamCount): {json.dumps(topics[:40], ensure_ascii=False)}\n"
+        f"FREE CALENDAR WINDOWS: {json.dumps(free_windows[:45], ensure_ascii=False)}\n"
+        f"CONSTRAINTS: weekday_cap={daily_cap_weekday}h/day, weekend_cap={daily_cap_weekend}h/day, reserve_final_24h={reserve_final_24h}.\n"
+        "RULES:\n"
+        "1. Schedule weak prerequisites and high leverageScore topics FIRST.\n"
+        "2. Give more time to mastery < 50% (repair_gap), moderate time to 50-74% (practice), brief recall to 75%+ (revision).\n"
+        "3. Use ONLY times inside FREE CALENDAR WINDOWS (never overlap classes or events).\n"
+        "4. If reserve_final_24h is true, place Active Recall / revision blocks in the 24h before each exam."
+    )
+    if syllabus_text:
+        prompt += f"\nSYLLABUS NOTES:\n{syllabus_text[:5000]}"
+
+    try:
+        parsed, provider_used = call_ai_json(prompt, response_schema=PREP_PLAN_SCHEMA)
+        if isinstance(parsed, dict) and isinstance(parsed.get("prep_blocks"), list):
+            return {
+                "prep_blocks": parsed["prep_blocks"],
+                "summary": parsed.get("summary") or {"total_hours": 0, "gaps_targeted": 0, "unscheduled_warnings": []},
+                "provider": provider_used,
+            }
+    except Exception as exc:
+        print("PREP PLAN AI FALLBACK:", repr(exc))
+
+    return _fallback_prep_plan(exams, topics, free_windows, reserve_final_24h)
+
+
+TOPIC_FLOWCHART_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "nodes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "id": {"type": "string"},
+                    "step_type": {"type": "string", "enum": ["prereq", "concept", "formula", "example", "pitfall", "checkpoint"]},
+                    "title": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "action_items": {"type": "array", "items": {"type": "string"}},
+                    "est_minutes": {"type": "integer"},
+                    "self_check_question": {"type": ["string", "null"]},
+                },
+                "required": ["id", "step_type", "title", "summary", "action_items", "est_minutes", "self_check_question"],
+            },
+        },
+        "edges": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "from": {"type": "string"},
+                    "to": {"type": "string"},
+                    "label": {"type": "string"},
+                },
+                "required": ["from", "to", "label"],
+            },
+        },
+        "mermaid_code": {"type": "string"},
+    },
+    "required": ["nodes", "edges", "mermaid_code"],
+}
+
+
+@app.post("/api/topic-flowchart")
+def generate_topic_flowchart(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Generate an actionable 5-7 step study flowchart tailored to a topic and mastery level."""
+    subject = str(payload.get("subject") or "Subject").strip()
+    topic = str(payload.get("topic") or "Topic").strip()
+    mastery = int(payload.get("mastery") if payload.get("mastery") is not None else 50)
+    gap_reason = str(payload.get("gap_reason") or "").strip()
+    prerequisites = payload.get("prerequisites") if isinstance(payload.get("prerequisites"), list) else []
+    focus_type = str(payload.get("focus_type") or "learn").strip()
+
+    prompt = (
+        f"Create a tailored 5-to-7 step study flowchart in JSON for:\n"
+        f"Subject: {subject}\nTopic: {topic}\nCurrent Mastery: {mastery}%\n"
+        f"Gap Reason: {gap_reason or 'General study'}\nPrerequisites: {json.dumps(prerequisites)}\nFocus Mode: {focus_type}\n\n"
+        "Return ONLY valid JSON with keys: nodes, edges, mermaid_code.\n"
+        "Each node: {id, step_type ('prereq'|'concept'|'formula'|'example'|'pitfall'|'checkpoint'), "
+        "title, summary, action_items (2-3 concrete bullets), est_minutes (integer 5-25), self_check_question (string on checkpoint or null)}.\n"
+        "Include a Mermaid v13 compatible 'flowchart TD' string in mermaid_code."
+    )
+
+    try:
+        parsed, provider_used = call_ai_json(prompt, response_schema=TOPIC_FLOWCHART_SCHEMA)
+        if isinstance(parsed, dict) and isinstance(parsed.get("nodes"), list):
+            return {
+                "nodes": parsed["nodes"],
+                "edges": parsed.get("edges") or [],
+                "mermaid_code": parsed.get("mermaid_code") or "flowchart TD\n  A[Start] --> B[Review]",
+                "provider": provider_used,
+            }
+    except Exception as exc:
+        print("FLOWCHART AI FALLBACK:", repr(exc))
+
+    # Clean deterministic fallback if AI keys are not configured
+    prereq_label = prerequisites[0] if prerequisites else f"{subject} Foundations"
+    nodes = [
+        {
+            "id": "n1",
+            "step_type": "prereq",
+            "title": f"Verify Prerequisite: {prereq_label}",
+            "summary": f"Confirm core definitions needed before tackling {topic}.",
+            "action_items": [f"Skim key definitions in {prereq_label}", "Solve 1 warm-up example"],
+            "est_minutes": 10,
+            "self_check_question": None,
+        },
+        {
+            "id": "n2",
+            "step_type": "concept",
+            "title": f"Core Concept: {topic}",
+            "summary": f"Build mental model for {topic} ({mastery}% current mastery).",
+            "action_items": ["Read core theorem/mechanism", "Write a 3-line summary in your own words"],
+            "est_minutes": 15,
+            "self_check_question": None,
+        },
+        {
+            "id": "n3",
+            "step_type": "formula",
+            "title": "Key Rules & Formulas",
+            "summary": f"Isolate the exact equations/syntax used in {topic}.",
+            "action_items": ["List boundary conditions", "Highlight units/edge cases"],
+            "est_minutes": 10,
+            "self_check_question": None,
+        },
+        {
+            "id": "n4",
+            "step_type": "example",
+            "title": "Worked Problem Walkthrough",
+            "summary": "Trace 2 exam-style problems step by step without peeking at the solution.",
+            "action_items": ["Attempt problem 1 timed (10m)", "Compare intermediate steps"],
+            "est_minutes": 15,
+            "self_check_question": None,
+        },
+        {
+            "id": "n5",
+            "step_type": "checkpoint",
+            "title": "Active Recall Checkpoint",
+            "summary": "Test yourself before closing the session.",
+            "action_items": [f"Explain {topic} aloud in 60 seconds", "Solve 1 unseen variation"],
+            "est_minutes": 10,
+            "self_check_question": f"What is the most common mistake when applying {topic}, and how do you verify your final answer?",
+        },
+    ]
+    edges = [
+        {"from": "n1", "to": "n2", "label": "ready"},
+        {"from": "n2", "to": "n3", "label": "next"},
+        {"from": "n3", "to": "n4", "label": "apply"},
+        {"from": "n4", "to": "n5", "label": "verify"},
+    ]
+    mermaid = "flowchart TD\n  n1[Prerequisite] --> n2[Core Concept]\n  n2 --> n3[Key Rules]\n  n3 --> n4[Worked Example]\n  n4 --> n5[Checkpoint]"
+    return {"nodes": nodes, "edges": edges, "mermaid_code": mermaid, "provider": "Local Template"}

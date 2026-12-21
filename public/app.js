@@ -82,6 +82,10 @@
       topics: [],
       syncedIds: [],
       syncedAttendance: [],
+      edges: [],
+      flowcharts: {},
+      activeTimer: null,
+      processedConfidenceIds: [],
       telegramLinkCode: "",
       telegramConnected: false,
       preferences: {
@@ -123,6 +127,10 @@
         topics: Array.isArray(parsed.topics) ? parsed.topics : [],
         syncedIds: Array.isArray(parsed.syncedIds) ? parsed.syncedIds : [],
         syncedAttendance: Array.isArray(parsed.syncedAttendance) ? parsed.syncedAttendance : [],
+        edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+        flowcharts: parsed.flowcharts && typeof parsed.flowcharts === "object" ? parsed.flowcharts : {},
+        activeTimer: parsed.activeTimer && typeof parsed.activeTimer === "object" ? parsed.activeTimer : null,
+        processedConfidenceIds: Array.isArray(parsed.processedConfidenceIds) ? parsed.processedConfidenceIds : [],
         telegramLinkCode: typeof parsed.telegramLinkCode === "string" ? parsed.telegramLinkCode : "",
         telegramConnected: parsed.telegramConnected === true,
         preferences: { ...base.preferences, ...(parsed.preferences || {}) }
@@ -816,53 +824,15 @@
 
   function updatePlannerUI() {
     const statusEl = document.getElementById("planner-status-text");
-    const cramToggle = document.getElementById("cram-mode-toggle");
-    const cramBanner = document.getElementById("cram-focus-banner");
-    const cramList = document.getElementById("cram-focus-list");
 
     const blocksCount = Array.isArray(autoPlannedBlocks) ? autoPlannedBlocks.length : 0;
 
     if (statusEl) {
-      if (cramModeEnabled) {
-        const { cramTopics } = getCramTriageContext();
-        statusEl.textContent = `Cram Mode active • ${cramTopics.length} urgent topics in next 72h`;
-      } else if (blocksCount > 0) {
+      if (blocksCount > 0) {
         const topTitle = autoPlannedBlocks[0].title.replace(/^Revise:\s*/, "");
         statusEl.textContent = `${blocksCount} priority blocks scheduled • Top urgency: ${topTitle}`;
       } else {
-        statusEl.textContent = "No auto-planned study blocks active";
-      }
-    }
-
-    if (cramToggle) {
-      cramToggle.classList.toggle("active", cramModeEnabled);
-      cramToggle.setAttribute("aria-pressed", String(cramModeEnabled));
-    }
-
-    if (cramBanner && cramList) {
-      if (!cramModeEnabled) {
-        cramBanner.classList.add("hidden");
-        cramList.innerHTML = "";
-      } else {
-        const { cramTopics } = getCramTriageContext();
-        cramBanner.classList.remove("hidden");
-        if (cramTopics.length === 0) {
-          cramList.innerHTML = `<span class="cram-topic-meta">No weak topics tied to exams in the next 72 hours.</span>`;
-        } else {
-          cramList.innerHTML = cramTopics
-            .map((entry) => {
-              const subj = entry.subject;
-              const tier = getMasteryTier(entry.topic.score);
-              return `
-                <button type="button" class="cram-topic-chip" data-topic-id="${escapeHtml(entry.topic.id)}">
-                  <span class="status-dot dot-${tier}" aria-hidden="true"></span>
-                  <span>${escapeHtml(entry.topic.name)}</span>
-                  <span class="cram-topic-meta">${entry.topic.score}% • ${subj ? escapeHtml(subj.code) : ""} • ${entry.daysToExam}d</span>
-                </button>
-              `;
-            })
-            .join("");
-        }
+        statusEl.textContent = "Ready to optimize weekly focus slots";
       }
     }
   }
@@ -1814,12 +1784,10 @@
 
     // Smart Planner buttons
     const autoPlanBtn = document.getElementById("auto-plan-btn");
-    const cramToggleBtn = document.getElementById("cram-mode-toggle");
     const clearPlanBtn = document.getElementById("clear-plan-btn");
     const importTimetableBtn = document.getElementById("import-timetable-btn");
     const timetableFileInput = document.getElementById("timetable-file-input");
     const plannerStatusEl = document.getElementById("planner-status-text");
-    const cramListEl = document.getElementById("cram-focus-list");
 
     async function compressImageIfNeeded(file) {
       if (!file || !file.type || !file.type.startsWith("image/")) {
@@ -2212,27 +2180,17 @@
       clearPlanBtn.addEventListener("click", () => {
         autoPlannedBlocks = [];
         writeStorage(STORAGE_KEYS.autoPlannedBlocks, JSON.stringify([]));
+        // Also remove Prepare for Test blocks tagged with source_type === "exam_prep"
+        if (activeUserId) {
+          currentUserData.deadlines = currentUserData.deadlines.filter(
+            (d) => (d.source_type || d.sourceType) !== "exam_prep"
+          );
+          customEntries.deadlines = currentUserData.deadlines;
+          saveUserData(activeUserId, currentUserData);
+        }
         updatePlannerUI();
         renderWeeklyGrid();
-      });
-    }
-
-    if (cramToggleBtn) {
-      cramToggleBtn.addEventListener("click", () => {
-        cramModeEnabled = !cramModeEnabled;
-        writeStorage(STORAGE_KEYS.cramMode, JSON.stringify(cramModeEnabled));
-        updatePlannerUI();
-        renderWeeklyGrid();
-        renderGapFinder();
-        applyCramModeToGraph();
-      });
-    }
-
-    if (cramListEl) {
-      cramListEl.addEventListener("click", (e) => {
-        const chip = e.target.closest(".cram-topic-chip");
-        if (!chip) return;
-        locateTopicInGraph(chip.dataset.topicId);
+        showToast("✓ Cleared auto-planned & exam prep blocks.");
       });
     }
 
@@ -2594,6 +2552,7 @@
 
   function buildVisGraphPayload() {
     const allItems = Array.from(graphItemById.values());
+    const rippleMap = computeRippleRankings(activeTopics, currentUserData.edges || [], activeDeadlines);
 
     const nodes = allItems.map((item) => {
       const groupKey = item.isExtracurricular ? "extracurricular" : item.subjectId;
@@ -2615,17 +2574,25 @@
       }
 
       const subj = subjectById.get(item.subjectId);
+      const rip = rippleMap.get(item.id);
+      const isBottleneck = Boolean(rip && rip.isBottleneck);
+      const baseColor = getNodeColorStyle(item, false);
+      const nodeColor = isBottleneck
+        ? { ...baseColor, border: "#f59e0b", highlight: { ...baseColor.highlight, border: "#fbbf24" } }
+        : baseColor;
+
       return {
         id: item.id,
-        label: `${item.name}  •  ${item.score}%`,
-        title: `${subj ? subj.code : ""} — ${item.name} (${item.score}%)`,
-        color: getNodeColorStyle(item, false),
+        label: isBottleneck ? `${item.name}  •  ${item.score}%\nBottleneck (${rip.downstreamCount})` : `${item.name}  •  ${item.score}%`,
+        title: `${subj ? subj.code : ""} — ${item.name} (${item.score}%)${isBottleneck ? ` • Blocks ${rip.downstreamCount} topics` : ""}`,
+        color: nodeColor,
         hidden,
         shape: "box",
-        margin: { top: 8, right: 14, bottom: 8, left: 14 },
-        borderWidth: 1,
-        borderWidthSelected: 1.8,
-        font: { color: "#FAFAFA", size: 12, face: "Inter" }
+        margin: isBottleneck ? { top: 11, right: 18, bottom: 11, left: 18 } : { top: 8, right: 14, bottom: 8, left: 14 },
+        borderWidth: isBottleneck ? 2.4 : 1,
+        borderWidthSelected: 2.6,
+        shadow: isBottleneck ? { enabled: true, color: "rgba(245, 158, 11, 0.35)", size: 12, x: 0, y: 0 } : false,
+        font: { color: "#FAFAFA", size: isBottleneck ? 13 : 12, face: "Inter" }
       };
     });
 
@@ -3089,43 +3056,136 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Gap Finder
+  // 4. Gap Finder & Prerequisite Ripple Ranking ("Leverage Score")
   // ---------------------------------------------------------------------------
+  let gapSortMode = "leverage"; // "leverage" | "mastery"
+
+  function computeRippleRankings(topics, edges, upcomingExams) {
+    const adj = new Map();
+    const byId = new Map();
+    const byName = new Map();
+
+    (topics || []).forEach((t) => {
+      byId.set(t.id, t);
+      byName.set(String(t.name || "").trim().toLowerCase(), t);
+      adj.set(t.id, new Set());
+    });
+
+    (topics || []).forEach((t) => {
+      (t.prerequisites || []).forEach((pRef) => {
+        const pTopic = byId.get(pRef) || byName.get(String(pRef || "").trim().toLowerCase());
+        if (pTopic && adj.has(pTopic.id)) {
+          adj.get(pTopic.id).add(t.id);
+        }
+      });
+    });
+
+    (edges || []).forEach((e) => {
+      const fromT = byId.get(e.from_topic) || byName.get(String(e.from_topic || "").trim().toLowerCase());
+      const toT = byId.get(e.to_topic) || byName.get(String(e.to_topic || "").trim().toLowerCase());
+      if (fromT && toT && adj.has(fromT.id)) {
+        adj.get(fromT.id).add(toT.id);
+      }
+    });
+
+    const urgentSubjects = new Set();
+    (upcomingExams || []).forEach((ex) => {
+      const due = ex.dueDate || ex.due_date;
+      if (!due) return;
+      const dLeft = daysBetweenToday(due);
+      if (dLeft >= 0 && dLeft <= 14) {
+        if (ex.subjectId) urgentSubjects.add(String(ex.subjectId).toLowerCase());
+        if (ex.weight) urgentSubjects.add(String(ex.weight).toLowerCase());
+      }
+    });
+
+    const rankings = new Map();
+    (topics || []).forEach((t) => {
+      const visited = new Set([t.id]);
+      const queue = [t.id];
+      const downstreamTopics = [];
+
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        const neighbors = adj.get(cur) || new Set();
+        neighbors.forEach((nextId) => {
+          if (!visited.has(nextId)) {
+            visited.add(nextId);
+            queue.push(nextId);
+            const nt = byId.get(nextId);
+            if (nt) downstreamTopics.push(nt.name);
+          }
+        });
+      }
+
+      const mastery = Number(t.score ?? t.mastery ?? 50);
+      const downstreamCount = downstreamTopics.length;
+      const weakness = Math.max(0, 100 - mastery);
+      const subj = subjectById.get(t.subjectId);
+      const subjMatch =
+        (t.subjectId && urgentSubjects.has(String(t.subjectId).toLowerCase())) ||
+        (subj &&
+          (urgentSubjects.has(String(subj.name || "").toLowerCase()) ||
+            urgentSubjects.has(String(subj.code || "").toLowerCase())));
+      const examBoost = subjMatch ? 1.35 : 1.0;
+      const leverageScore = Math.round(weakness * (1 + 0.45 * downstreamCount) * examBoost);
+
+      rankings.set(t.id, {
+        downstreamTopics,
+        downstreamCount,
+        leverageScore,
+        isBottleneck: downstreamCount >= 2 && mastery < 55
+      });
+    });
+
+    return rankings;
+  }
+
   function renderGapFinder() {
     const listEl = document.getElementById("gap-cards-list");
     const summaryBadge = document.getElementById("gap-summary-badge");
     if (!listEl) return;
 
-    let gaps = computeDiagnosticGaps();
+    const rankings = computeRippleRankings(activeTopics, currentUserData.edges || [], activeDeadlines);
+    let gaps = computeDiagnosticGaps().map((g) => ({
+      ...g,
+      ripple: rankings.get(g.topic.id) || { downstreamTopics: [], downstreamCount: 0, leverageScore: 100 - g.topic.score, isBottleneck: false }
+    }));
 
-    if (cramModeEnabled) {
-      const { cramTopicIds } = getCramTriageContext();
-      gaps = gaps.filter((g) => cramTopicIds.has(g.topic.id));
+    if (gapSortMode === "leverage") {
+      gaps.sort((a, b) => b.ripple.leverageScore - a.ripple.leverageScore || a.topic.score - b.topic.score);
+    } else {
+      gaps.sort((a, b) => a.topic.score - b.topic.score);
     }
 
     if (summaryBadge) {
       const directCount = gaps.filter((g) => g.isSelfWeak).length;
       const rippleCount = gaps.length - directCount;
-      summaryBadge.textContent = cramModeEnabled
-        ? `72h Cram Triage • ${gaps.length} Priority Topics`
-        : `${directCount} Critical (<65%) • ${rippleCount} Prerequisite-Exposed`;
+      summaryBadge.textContent = `${directCount} Critical (<65%) • ${rippleCount} Prerequisite-Exposed`;
     }
 
     if (!gaps.length) {
-      const msg = cramModeEnabled
-        ? "No weak or prerequisite-exposed topics have exams in the next 72 hours."
-        : activeTopics.length === 0
-        ? "No gaps flagged yet. Add topics via + Add or sync scores to run diagnostics."
-        : "All topics and prerequisites are above 65% mastery.";
+      const msg =
+        activeTopics.length === 0
+          ? "No gaps flagged yet. Upload Grades & Syllabus or add topics to run diagnostics."
+          : "All topics and prerequisites are above 65% mastery.";
       listEl.innerHTML = `<div class="graph-info-bar"><div class="info-empty">${msg}</div></div>`;
       return;
     }
 
     listEl.innerHTML = gaps
       .map((gap) => {
-        const { topic, subject, isSelfWeak, causeText } = gap;
+        const { topic, subject, isSelfWeak, causeText, ripple } = gap;
         const tier = getMasteryTier(topic.score);
         const sevLabel = isSelfWeak ? "Critical Gap" : "Weak Foundation";
+        const blocksPill =
+          ripple.downstreamCount > 0
+            ? `<span class="blocks-pill" title="Unlocks: ${escapeHtml(ripple.downstreamTopics.join(", "))}">Blocks ${ripple.downstreamCount} topic${ripple.downstreamCount === 1 ? "" : "s"}</span>`
+            : "";
+        const unlocksLine =
+          ripple.downstreamCount > 0
+            ? `<div class="gap-unlocks-line">Unlocks: ${escapeHtml(ripple.downstreamTopics.slice(0, 4).join(", "))}</div>`
+            : "";
 
         return `
           <article class="gap-card">
@@ -3137,7 +3197,10 @@
               <div class="gap-badges">
                 <span class="subject-pill">${escapeHtml(subject ? `${subject.code} • ${subject.shortName}` : "")}</span>
                 <span class="severity-tag">${sevLabel}</span>
+                <span class="leverage-pill">Leverage: ${ripple.leverageScore}</span>
+                ${blocksPill}
               </div>
+              ${unlocksLine}
             </div>
 
             <div class="gap-meter-col">
@@ -3154,7 +3217,10 @@
               <strong>Cause:</strong> ${escapeHtml(causeText)}
             </div>
 
-            <div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="planner-btn planner-btn-accent gap-flowchart-btn" data-topic-id="${escapeHtml(topic.id)}">
+                Study Flowchart
+              </button>
               <button type="button" class="locate-btn" data-topic-id="${escapeHtml(topic.id)}">
                 Locate in Graph
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -3170,11 +3236,40 @@
 
   function initGapFinder() {
     const listEl = document.getElementById("gap-cards-list");
+    const sortLevBtn = document.getElementById("gap-sort-leverage");
+    const sortMasBtn = document.getElementById("gap-sort-mastery");
     if (!listEl) return;
+
+    function setSort(mode) {
+      gapSortMode = mode;
+      if (sortLevBtn) sortLevBtn.classList.toggle("active", mode === "leverage");
+      if (sortMasBtn) sortMasBtn.classList.toggle("active", mode === "mastery");
+      renderGapFinder();
+    }
+
+    if (sortLevBtn) sortLevBtn.addEventListener("click", () => setSort("leverage"));
+    if (sortMasBtn) sortMasBtn.addEventListener("click", () => setSort("mastery"));
 
     renderGapFinder();
 
     listEl.addEventListener("click", (e) => {
+      const fcBtn = e.target.closest(".gap-flowchart-btn");
+      if (fcBtn && openFlowchartHelper) {
+        const t = topicById.get(fcBtn.dataset.topicId);
+        if (t) {
+          const s = subjectById.get(t.subjectId);
+          openFlowchartHelper({
+            blockId: null,
+            subject: s ? s.name : "General",
+            topic: t.name,
+            mastery: t.score,
+            gap_reason: t.summary || "",
+            prerequisites: t.prerequisites || [],
+            focus_type: t.score < 50 ? "repair_gap" : "practice"
+          });
+        }
+        return;
+      }
       const btn = e.target.closest(".locate-btn");
       if (!btn) return;
       locateTopicInGraph(btn.dataset.topicId);
@@ -4406,6 +4501,12 @@
       if (deleteAllBtn) deleteAllBtn.classList.add("hidden");
       if (deleteBtn) deleteBtn.textContent = "Delete";
 
+      const fcBtn = document.getElementById("open-block-flowchart-btn");
+      const confWrap = document.getElementById("edit-confidence-wrap");
+      const showFc = norm.itemType === "event" || norm.type === "STUDY" || norm.type === "Exam";
+      if (fcBtn) fcBtn.classList.toggle("hidden", !showFc);
+      if (confWrap) confWrap.classList.toggle("hidden", norm.type !== "STUDY");
+
       if (metaEl) metaEl.textContent = `${norm.itemType === "event" ? "EVENT" : "TASK"} • ${norm.dueDate}`;
       if (titleEl) titleEl.textContent = norm.title || "Edit Item";
       if (editTitleInput) editTitleInput.value = norm.title || "";
@@ -4442,6 +4543,20 @@
       if (editAttWrap) editAttWrap.classList.toggle("hidden", !isClassBlock);
       if (deleteAllBtn) deleteAllBtn.classList.toggle("hidden", !isRecurring);
       if (deleteBtn) deleteBtn.textContent = isRecurring ? "Delete (This Day)" : "Delete";
+
+      const isStudyOrClass =
+        block.category === "study" ||
+        isClassBlock;
+      const fcBtn = document.getElementById("open-block-flowchart-btn");
+      const confWrap = document.getElementById("edit-confidence-wrap");
+      const confTopicInput = document.getElementById("block-confidence-topic-input");
+      if (fcBtn) fcBtn.classList.toggle("hidden", !isStudyOrClass);
+      if (confWrap) confWrap.classList.toggle("hidden", !isStudyOrClass);
+      if (confTopicInput) {
+        confTopicInput.classList.add("hidden");
+        confTopicInput.value = "";
+      }
+      document.querySelectorAll("#block-confidence-meter .conf-dot-btn").forEach((b) => b.classList.remove("active"));
 
       if (isClassBlock) {
         const attMap = (currentUserData.preferences && currentUserData.preferences.attendance) || {};
@@ -4555,6 +4670,123 @@
         openBlockModal(item.id, dateIso, dayKey);
       }
     };
+
+    const openFcBtn = document.getElementById("open-block-flowchart-btn");
+    if (openFcBtn) {
+      openFcBtn.addEventListener("click", () => {
+        const curTitle = (editTitleInput?.value || "Topic").trim();
+        const cleanTopic = curTitle.replace(/^(Revise:|Fix Gap:|Self-Study:|Prep:)\s*/i, "").trim();
+        const matchedTopic = activeTopics.find(
+          (t) => t.name.toLowerCase() === cleanTopic.toLowerCase()
+        );
+        const subjObj = matchedTopic ? subjectById.get(matchedTopic.subjectId) : null;
+        const bId = selectedBlockId;
+        closeBlockModal();
+        if (openFlowchartHelper) {
+          openFlowchartHelper({
+            blockId: bId,
+            subject: subjObj ? subjObj.name : "General",
+            topic: matchedTopic ? matchedTopic.name : cleanTopic,
+            mastery: matchedTopic ? matchedTopic.score : 50,
+            gap_reason: matchedTopic ? matchedTopic.summary : "",
+            prerequisites: matchedTopic ? matchedTopic.prerequisites : [],
+            focus_type: "learn"
+          });
+        }
+      });
+    }
+
+    const confMeter = document.getElementById("block-confidence-meter");
+    const confTopicInput = document.getElementById("block-confidence-topic-input");
+    let pendingConfLevel = null;
+
+    function applyConfidenceToTopic(subjectName, topicName, level) {
+      if (!activeUserId || !topicName) return;
+      const confMap = { 1: 20, 2: 35, 3: 55, 4: 75, 5: 90 };
+      const mappedScore = confMap[level] ?? 50;
+
+      let subj = currentUserData.subjects.find(
+        (s) =>
+          s.name.toLowerCase() === subjectName.toLowerCase() ||
+          s.shortName?.toLowerCase() === subjectName.toLowerCase()
+      );
+      if (!subj) {
+        const subjId = slugifyId("subj", subjectName);
+        subj = {
+          id: subjId,
+          code: subjectName.replace(/[^a-zA-Z0-9]/g, "").slice(0, 4).toUpperCase() || "SUBJ",
+          name: subjectName,
+          shortName: subjectName.slice(0, 16),
+          credits: 3,
+          color: "#38BDF8"
+        };
+        currentUserData.subjects.push(subj);
+        activeGraphGroups.add(subjId);
+      }
+
+      const tIdx = currentUserData.topics.findIndex(
+        (t) => t.name.toLowerCase() === topicName.toLowerCase()
+      );
+      if (tIdx >= 0) {
+        const prevScore = Number(currentUserData.topics[tIdx].score ?? 50);
+        currentUserData.topics[tIdx] = {
+          ...currentUserData.topics[tIdx],
+          score: Math.round((prevScore + mappedScore) / 2),
+          summary: level <= 2 ? "Logged low confidence in class" : currentUserData.topics[tIdx].summary
+        };
+      } else {
+        currentUserData.topics.push({
+          id: slugifyId("topic", topicName),
+          subjectId: subj.id,
+          name: topicName,
+          score: mappedScore,
+          prerequisites: [],
+          estHours: 2.0,
+          summary: level <= 2 ? "Logged low confidence in class" : "Confidence logged from calendar"
+        });
+      }
+
+      customEntries.subjects = currentUserData.subjects;
+      customEntries.topics = currentUserData.topics;
+      saveUserData(activeUserId, currentUserData);
+      refreshAllViews();
+      showToast(`✓ Logged confidence (${level}/5) for ${topicName}.`);
+    }
+
+    if (confMeter) {
+      confMeter.addEventListener("click", (e) => {
+        const btn = e.target.closest(".conf-dot-btn");
+        if (!btn) return;
+        const level = Number(btn.dataset.conf || 3);
+        pendingConfLevel = level;
+        confMeter.querySelectorAll(".conf-dot-btn").forEach((b) => b.classList.toggle("active", b === btn));
+
+        const rawTitle = (editTitleInput?.value || "").trim();
+        const cleaned = rawTitle.replace(/^(Revise:|Fix Gap:|Self-Study:|Prep:)\s*/i, "").trim();
+        const existingTopic = activeTopics.find((t) => t.name.toLowerCase() === cleaned.toLowerCase());
+
+        if ((level <= 2) && !existingTopic && confTopicInput) {
+          confTopicInput.classList.remove("hidden");
+          confTopicInput.focus();
+        } else {
+          if (confTopicInput) confTopicInput.classList.add("hidden");
+          applyConfidenceToTopic(cleaned || "General", existingTopic ? existingTopic.name : cleaned, level);
+        }
+      });
+    }
+
+    if (confTopicInput) {
+      confTopicInput.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        const specificTopic = confTopicInput.value.trim();
+        if (!specificTopic || !pendingConfLevel) return;
+        const subjectName = (editTitleInput?.value || "General").trim();
+        applyConfidenceToTopic(subjectName, specificTopic, pendingConfLevel);
+        confTopicInput.value = "";
+        confTopicInput.classList.add("hidden");
+      });
+    }
 
     [closeBtn, editCancelBtn, splitCancelBtn].forEach((btn) => {
       if (btn) btn.addEventListener("click", closeBlockModal);
@@ -5116,6 +5348,59 @@
         }
       }
 
+      if (Array.isArray(data.confidence_logs)) {
+        const processed = new Set(currentUserData.processedConfidenceIds || []);
+        const confMap = { 1: 20, 2: 35, 3: 55, 4: 75, 5: 90 };
+        for (const log of data.confidence_logs) {
+          if (!log || !log.id || processed.has(log.id)) continue;
+          processed.add(log.id);
+          const subjName = String(log.subject || "General").trim();
+          const topicName = String(log.topic || "Topic").trim();
+          const mappedScore = confMap[Number(log.confidence || 2)] ?? 35;
+
+          let subj = currentUserData.subjects.find(
+            (s) => s.name.toLowerCase() === subjName.toLowerCase()
+          );
+          if (!subj) {
+            const subjId = slugifyId("subj", subjName);
+            subj = {
+              id: subjId,
+              code: subjName.replace(/[^a-zA-Z0-9]/g, "").slice(0, 4).toUpperCase() || "SUBJ",
+              name: subjName,
+              shortName: subjName.slice(0, 16),
+              credits: 3,
+              color: "#38BDF8"
+            };
+            currentUserData.subjects.push(subj);
+            activeGraphGroups.add(subjId);
+          }
+
+          const tIdx = currentUserData.topics.findIndex(
+            (t) => t.name.toLowerCase() === topicName.toLowerCase()
+          );
+          if (tIdx >= 0) {
+            const prevScore = Number(currentUserData.topics[tIdx].score ?? 50);
+            currentUserData.topics[tIdx] = {
+              ...currentUserData.topics[tIdx],
+              score: Math.round((prevScore + mappedScore) / 2),
+              summary: "Logged low confidence via Telegram/Class"
+            };
+          } else {
+            currentUserData.topics.push({
+              id: slugifyId("topic", topicName),
+              subjectId: subj.id,
+              name: topicName,
+              score: mappedScore,
+              prerequisites: [],
+              estHours: 2.0,
+              summary: "Logged low confidence via Telegram/Class"
+            });
+          }
+          changed = true;
+        }
+        currentUserData.processedConfidenceIds = Array.from(processed);
+      }
+
       if (changed) {
         currentUserData.syncedIds = Array.from(seen);
         currentUserData.preferences.graphFilters = Array.from(activeGraphGroups);
@@ -5171,6 +5456,7 @@
 
   let openCardEditHelper = null;
   let openConflictModalHelper = null;
+  let openFlowchartHelper = null;
 
   function checkAndPromptConflicts(forceOpen = false) {
     const days = buildEnrichedWeeklyDays(currentWeekOffset);
@@ -5430,6 +5716,846 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Upload Grades & Syllabus Modal (/api/analyze-gaps)
+  // ---------------------------------------------------------------------------
+  function initGradesAndSyllabusModal() {
+    const backdrop = document.getElementById("grades-syllabus-backdrop");
+    const closeBtn = document.getElementById("gs-modal-close");
+    const cancelBtn = document.getElementById("gs-cancel-btn");
+    const form = document.getElementById("form-grades-syllabus");
+    const gradesFile = document.getElementById("gs-grades-file");
+    const gradesText = document.getElementById("gs-grades-text");
+    const syllabusFile = document.getElementById("gs-syllabus-file");
+    const syllabusText = document.getElementById("gs-syllabus-text");
+    const statusEl = document.getElementById("gs-modal-status");
+    const analyzeBtn = document.getElementById("gs-analyze-btn");
+
+    const triggerBtns = [
+      document.getElementById("kg-upload-btn"),
+      document.getElementById("gap-upload-btn")
+    ].filter(Boolean);
+
+    if (!backdrop || !form) return;
+
+    function closeModal() {
+      backdrop.classList.add("hidden");
+      if (statusEl) statusEl.classList.add("hidden");
+    }
+
+    triggerBtns.forEach((btn) => {
+      btn.addEventListener("click", () => backdrop.classList.remove("hidden"));
+    });
+    if (closeBtn) closeBtn.addEventListener("click", closeModal);
+    if (cancelBtn) cancelBtn.addEventListener("click", closeModal);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) closeModal();
+    });
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!activeUserId) return;
+      const gFile = gradesFile?.files?.[0] || null;
+      const sFile = syllabusFile?.files?.[0] || null;
+      const gTxt = (gradesText?.value || "").trim();
+      const sTxt = (syllabusText?.value || "").trim();
+
+      if (!gFile && !sFile && !gTxt && !sTxt) {
+        if (statusEl) {
+          statusEl.textContent = "Upload a file or paste grades/syllabus text first.";
+          statusEl.classList.remove("hidden");
+        }
+        return;
+      }
+
+      const orig = analyzeBtn ? analyzeBtn.textContent : "Analyze & Map Gaps";
+      if (analyzeBtn) {
+        analyzeBtn.disabled = true;
+        analyzeBtn.textContent = "Analyzing...";
+      }
+      if (statusEl) {
+        statusEl.textContent = "Analyzing grades, syllabus, and prerequisite chains...";
+        statusEl.classList.remove("hidden");
+      }
+
+      try {
+        const fd = new FormData();
+        if (gFile) fd.append("grades_file", gFile);
+        if (sFile) fd.append("syllabus_file", sFile);
+        if (gTxt) fd.append("grades_text", gTxt);
+        if (sTxt) fd.append("syllabus_text", sTxt);
+        fd.append("existing_topics_json", JSON.stringify(currentUserData.topics || []));
+
+        const res = await fetch("/api/analyze-gaps", { method: "POST", body: fd });
+        if (!res.ok) {
+          const err = await res.text();
+          throw new Error(`HTTP ${res.status}: ${err.slice(0, 100)}`);
+        }
+        const data = await res.json();
+
+        const subjIdMap = new Map();
+        (data.subjects || []).forEach((s) => {
+          const existing = currentUserData.subjects.find(
+            (x) =>
+              x.name.toLowerCase() === String(s.name || "").toLowerCase() ||
+              x.code.toLowerCase() === String(s.code || "").toLowerCase()
+          );
+          if (existing) {
+            subjIdMap.set(s.name.toLowerCase(), existing.id);
+          } else {
+            const newId = s.id || slugifyId("subj", s.name);
+            currentUserData.subjects.push({
+              id: newId,
+              code: s.code || s.name.slice(0, 4).toUpperCase(),
+              name: s.name,
+              shortName: s.name.slice(0, 18),
+              credits: 3,
+              color: "#38BDF8"
+            });
+            subjIdMap.set(s.name.toLowerCase(), newId);
+            activeGraphGroups.add(newId);
+          }
+        });
+
+        (data.topics || []).forEach((t) => {
+          const sKey = String(t.subject || "General").toLowerCase();
+          let sId = subjIdMap.get(sKey);
+          if (!sId) {
+            sId = slugifyId("subj", t.subject || "General");
+            currentUserData.subjects.push({
+              id: sId,
+              code: String(t.subject || "SUBJ").slice(0, 4).toUpperCase(),
+              name: t.subject || "General",
+              shortName: String(t.subject || "General").slice(0, 18),
+              credits: 3,
+              color: "#38BDF8"
+            });
+            subjIdMap.set(sKey, sId);
+            activeGraphGroups.add(sId);
+          }
+
+          const tNorm = String(t.name || "").trim().toLowerCase();
+          const idx = currentUserData.topics.findIndex(
+            (x) => String(x.name || "").trim().toLowerCase() === tNorm
+          );
+          const topicObj = {
+            id: idx >= 0 ? currentUserData.topics[idx].id : t.id || slugifyId("topic", t.name),
+            subjectId: sId,
+            name: t.name,
+            score: Math.max(0, Math.min(100, Number(t.mastery ?? 50))),
+            prerequisites: Array.isArray(t.prerequisites) ? t.prerequisites : [],
+            estHours: Number(t.estimated_hours ?? 2.0),
+            summary: t.gap_reason || ""
+          };
+          if (idx >= 0) currentUserData.topics[idx] = topicObj;
+          else currentUserData.topics.push(topicObj);
+        });
+
+        if (Array.isArray(data.edges)) {
+          const existingEdges = Array.isArray(currentUserData.edges) ? [...currentUserData.edges] : [];
+          data.edges.forEach((e) => {
+            if (
+              e.from_topic &&
+              e.to_topic &&
+              !existingEdges.some((x) => x.from_topic === e.from_topic && x.to_topic === e.to_topic)
+            ) {
+              existingEdges.push(e);
+            }
+          });
+          currentUserData.edges = existingEdges;
+        }
+
+        customEntries.subjects = currentUserData.subjects;
+        customEntries.topics = currentUserData.topics;
+        currentUserData.preferences.graphFilters = Array.from(activeGraphGroups);
+        saveUserData(activeUserId, currentUserData);
+        refreshAllViews();
+        closeModal();
+        showToast(`✓ Mapped ${(data.topics || []).length} topics into Knowledge Graph & Gap Finder.`);
+      } catch (err) {
+        if (statusEl) {
+          statusEl.textContent = err.message || "Analysis failed.";
+          statusEl.classList.remove("hidden");
+        }
+      } finally {
+        if (analyzeBtn) {
+          analyzeBtn.disabled = false;
+          analyzeBtn.textContent = orig;
+        }
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Prepare for Test Modal (/api/generate-prep-plan)
+  // ---------------------------------------------------------------------------
+  function initPrepareForTestModal() {
+    const triggerBtn = document.getElementById("prepare-test-btn");
+    const backdrop = document.getElementById("prep-plan-backdrop");
+    const closeBtn = document.getElementById("prep-modal-close");
+    const cancelBtn = document.getElementById("prep-cancel-btn");
+    const examsBox = document.getElementById("prep-exams-checklist");
+    const extraSyllabus = document.getElementById("prep-extra-syllabus");
+    const capWeekday = document.getElementById("prep-cap-weekday");
+    const capWeekend = document.getElementById("prep-cap-weekend");
+    const reserve24 = document.getElementById("prep-reserve-24h");
+    const generateBtn = document.getElementById("prep-generate-btn");
+    const applyBtn = document.getElementById("prep-apply-btn");
+    const previewWrap = document.getElementById("prep-preview-wrap");
+    const previewSummary = document.getElementById("prep-preview-summary");
+    const previewList = document.getElementById("prep-preview-list");
+    const statusEl = document.getElementById("prep-modal-status");
+
+    if (!triggerBtn || !backdrop) return;
+
+    let generatedBlocks = [];
+
+    function closeModal() {
+      backdrop.classList.add("hidden");
+    }
+
+    function buildFreeWindowsUntil(maxDateIso) {
+      const windows = [];
+      const startDt = new Date(TODAY);
+      const endDt = maxDateIso ? parseLocalDate(maxDateIso) : new Date(TODAY.getTime() + 7 * 86400000);
+      const daysDiff = Math.max(1, Math.min(21, Math.round((endDt - startDt) / 86400000) + 1));
+
+      for (let d = 0; d < daysDiff; d++) {
+        const dt = new Date(startDt.getFullYear(), startDt.getMonth(), startDt.getDate() + d);
+        const iso = formatIsoDate(dt);
+        const isWknd = dt.getDay() === 0 || dt.getDay() === 6;
+        windows.push({
+          date: iso,
+          start_time: isWknd ? "10:00" : "18:00",
+          end_time: isWknd ? "13:00" : "21:00"
+        });
+        if (isWknd) {
+          windows.push({ date: iso, start_time: "15:00", end_time: "18:00" });
+        }
+      }
+      return windows;
+    }
+
+    triggerBtn.addEventListener("click", () => {
+      const upcoming = activeDeadlines.filter((d) => daysBetweenToday(d.dueDate) >= 0);
+      if (examsBox) {
+        examsBox.innerHTML = upcoming.length
+          ? upcoming
+              .map(
+                (ex) => `
+                  <label class="checkbox-inline-row">
+                    <input type="checkbox" class="prep-exam-cb" value="${escapeHtml(ex.id)}" checked />
+                    <span>${escapeHtml(ex.title)} (${escapeHtml(ex.dueDate)})</span>
+                  </label>
+                `
+              )
+              .join("")
+          : `<span class="planner-status-text">No upcoming exams found — add an exam or paste syllabus below.</span>`;
+      }
+      generatedBlocks = [];
+      if (previewWrap) previewWrap.classList.add("hidden");
+      if (applyBtn) applyBtn.classList.add("hidden");
+      if (statusEl) statusEl.classList.add("hidden");
+      backdrop.classList.remove("hidden");
+    });
+
+    [closeBtn, cancelBtn].forEach((b) => {
+      if (b) b.addEventListener("click", closeModal);
+    });
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) closeModal();
+    });
+
+    if (generateBtn) {
+      generateBtn.addEventListener("click", async () => {
+        const selectedIds = new Set(
+          Array.from(document.querySelectorAll(".prep-exam-cb:checked")).map((cb) => cb.value)
+        );
+        const selectedExams = activeDeadlines.filter((d) => selectedIds.has(d.id));
+        const maxDate = selectedExams.reduce((acc, d) => (d.dueDate > acc ? d.dueDate : acc), "");
+
+        const rankings = computeRippleRankings(activeTopics, currentUserData.edges || [], activeDeadlines);
+        const rankedTopics = activeTopics.map((t) => {
+          const s = subjectById.get(t.subjectId);
+          const r = rankings.get(t.id) || {};
+          return {
+            name: t.name,
+            subject: s ? s.name : "General",
+            mastery: t.score,
+            prerequisites: t.prerequisites || [],
+            leverageScore: r.leverageScore || 100 - t.score,
+            downstreamCount: r.downstreamCount || 0
+          };
+        });
+
+        const orig = generateBtn.textContent;
+        generateBtn.disabled = true;
+        generateBtn.textContent = "Generating...";
+        if (statusEl) {
+          statusEl.textContent = "Building prerequisite-first study schedule...";
+          statusEl.classList.remove("hidden");
+        }
+
+        try {
+          const res = await fetch("/api/generate-prep-plan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              exams: selectedExams,
+              syllabus_text: (extraSyllabus?.value || "").trim(),
+              topics: rankedTopics,
+              free_windows: buildFreeWindowsUntil(maxDate),
+              daily_cap_weekday: Number(capWeekday?.value || 3),
+              daily_cap_weekend: Number(capWeekend?.value || 6),
+              reserve_final_24h: reserve24 ? reserve24.checked : true,
+              today_ist: formatIsoDate(TODAY)
+            })
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          generatedBlocks = Array.isArray(data.prep_blocks) ? data.prep_blocks : [];
+
+          if (previewWrap && previewList && previewSummary) {
+            previewWrap.classList.remove("hidden");
+            const sum = data.summary || {};
+            previewSummary.textContent = `Plan Ready: ${generatedBlocks.length} blocks (${sum.total_hours || 0}h • ${sum.gaps_targeted || 0} gaps targeted)`;
+            previewList.innerHTML = generatedBlocks
+              .map(
+                (b) => `
+                  <div class="prep-preview-row">
+                    <span><strong>${escapeHtml(b.topic)}</strong> (${escapeHtml(b.subject)})</span>
+                    <span class="mono-readout">${escapeHtml(b.date)} ${escapeHtml(b.start_time)}–${escapeHtml(b.end_time)}</span>
+                  </div>
+                `
+              )
+              .join("");
+          }
+          if (applyBtn) applyBtn.classList.toggle("hidden", generatedBlocks.length === 0);
+          if (statusEl) statusEl.classList.add("hidden");
+        } catch (err) {
+          if (statusEl) {
+            statusEl.textContent = err.message || "Could not generate prep plan.";
+            statusEl.classList.remove("hidden");
+          }
+        } finally {
+          generateBtn.disabled = false;
+          generateBtn.textContent = orig;
+        }
+      });
+    }
+
+    if (applyBtn) {
+      applyBtn.addEventListener("click", () => {
+        if (!activeUserId || generatedBlocks.length === 0) return;
+        const planId = `prep_${Date.now()}`;
+        generatedBlocks.forEach((b, idx) => {
+          currentUserData.deadlines.push({
+            id: `dl_prep_${Date.now()}_${idx}`,
+            title: `Prep: ${b.topic}`,
+            subjectId: null,
+            dueDate: b.date,
+            time: `${b.start_time}–${b.end_time}`,
+            time_label: `${b.start_time}–${b.end_time}`,
+            type: "STUDY",
+            weight: b.subject || "Exam Prep",
+            itemType: "event",
+            startTime: b.start_time,
+            endTime: b.end_time,
+            hasExplicitTime: true,
+            badgeLabel: "STUDY",
+            source_type: "exam_prep",
+            prep_plan_id: planId
+          });
+        });
+        customEntries.deadlines = currentUserData.deadlines;
+        saveUserData(activeUserId, currentUserData);
+        refreshAllViews();
+        closeModal();
+        showToast(`✓ Applied ${generatedBlocks.length} study blocks to calendar.`);
+        checkAndPromptConflicts();
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Topic Study Flowchart + Drift-Proof Focus Timer + Auto-Rollover
+  // ---------------------------------------------------------------------------
+  function initStudyFlowchartModal() {
+    const backdrop = document.getElementById("flowchart-backdrop");
+    const closeBtn = document.getElementById("fc-modal-close");
+    const metaEl = document.getElementById("fc-modal-meta");
+    const titleEl = document.getElementById("fc-modal-title");
+    const nodesContainer = document.getElementById("fc-nodes-container");
+    const copyMermaidBtn = document.getElementById("fc-copy-mermaid-btn");
+    const regenBtn = document.getElementById("fc-regen-btn");
+    const completeSessionBtn = document.getElementById("fc-complete-session-btn");
+
+    const timerReadout = document.getElementById("fc-timer-readout");
+    const timerToggleBtn = document.getElementById("fc-timer-toggle-btn");
+    const timerAdd5Btn = document.getElementById("fc-timer-add5-btn");
+    const timerFinishBtn = document.getElementById("fc-timer-finish-btn");
+    const presetBtns = Array.from(document.querySelectorAll(".fc-timer-presets .mini-preset-btn"));
+    const miniTimerPill = document.getElementById("floating-mini-timer");
+    const miniTimerText = document.getElementById("floating-timer-text");
+
+    const wrapupBanner = document.getElementById("fc-wrapup-banner");
+    const wrapupSummary = document.getElementById("fc-wrapup-summary");
+    const rolloverSlotsEl = document.getElementById("fc-rollover-slots");
+
+    if (!backdrop) return;
+
+    const ORIGINAL_TITLE = document.title;
+    let activeCtx = null;
+    let currentFlowchart = null;
+    let tickInterval = null;
+
+    function playGentleChime() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(523.25, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(659.25, ctx.currentTime + 0.25);
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.6);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.6);
+      } catch {
+        // Ignore audio blocks
+      }
+    }
+
+    function formatClock(ms) {
+      const totalSec = Math.max(0, Math.ceil(ms / 1000));
+      const m = Math.floor(totalSec / 60);
+      const s = totalSec % 60;
+      return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    }
+
+    function getCacheKey(subject, topic) {
+      return `${String(subject || "General").trim()}::${String(topic || "Topic").trim()}`;
+    }
+
+    function findNextFreeSlots(durationMins, count = 3) {
+      const istNow = getIstNowInfo();
+      const slots = [];
+      const busyByDate = new Map();
+      const days = buildEnrichedWeeklyDays(0);
+      days.forEach((d) => {
+        busyByDate.set(
+          d.isoDate,
+          d.items
+            .filter((it) => !it.isUntimedCollegeEvent && it.isTimedSlot)
+            .map((it) => [it.effectiveStartMins, it.effectiveEndMins])
+            .sort((a, b) => a[0] - b[0])
+        );
+      });
+
+      for (let dOff = 0; dOff < 5 && slots.length < count; dOff++) {
+        const dt = new Date(TODAY.getFullYear(), TODAY.getMonth(), TODAY.getDate() + dOff);
+        const iso = formatIsoDate(dt);
+        const busy = busyByDate.get(iso) || [];
+        let cursor = dOff === 0 ? Math.max(7 * 60, Math.ceil((istNow.mins + 15) / 15) * 15) : 7 * 60;
+        const endOfDay = 23 * 60;
+
+        for (const [bS, bE] of busy) {
+          if (bS - cursor >= durationMins) {
+            slots.push({ date: iso, start: formatMinutes24(cursor), end: formatMinutes24(cursor + durationMins) });
+            if (slots.length >= count) break;
+          }
+          cursor = Math.max(cursor, bE);
+        }
+        if (slots.length < count && endOfDay - cursor >= durationMins) {
+          slots.push({ date: iso, start: formatMinutes24(cursor), end: formatMinutes24(cursor + durationMins) });
+        }
+      }
+      return slots;
+    }
+
+    function triggerSessionWrapUp() {
+      if (!currentFlowchart || !activeCtx) return;
+      const nodes = currentFlowchart.nodes || [];
+      const doneCount = nodes.filter((n) => n.done).length;
+      const unchecked = nodes.filter((n) => !n.done);
+
+      if (unchecked.length === 0) {
+        if (wrapupBanner && wrapupSummary && rolloverSlotsEl) {
+          wrapupBanner.classList.remove("hidden");
+          wrapupSummary.textContent = `All ${nodes.length}/${nodes.length} steps completed! Click "Complete Session (+15% Mastery)" below.`;
+          rolloverSlotsEl.innerHTML = "";
+        }
+        return;
+      }
+
+      const rawMins = unchecked.reduce((sum, n) => sum + Number(n.est_minutes || 10), 0);
+      const remainingMins = Math.min(90, Math.max(15, Math.ceil(rawMins / 15) * 15));
+      const freeSlots = findNextFreeSlots(remainingMins, 3);
+
+      // Proportional mastery bump
+      const frac = nodes.length > 0 ? doneCount / nodes.length : 0;
+      const partialGain = Math.round(15 * frac);
+      if (partialGain > 0 && activeUserId) {
+        const tIdx = currentUserData.topics.findIndex(
+          (t) => t.name.toLowerCase() === activeCtx.topic.toLowerCase()
+        );
+        if (tIdx >= 0) {
+          currentUserData.topics[tIdx].score = Math.min(100, Number(currentUserData.topics[tIdx].score || 50) + partialGain);
+          customEntries.topics = currentUserData.topics;
+          saveUserData(activeUserId, currentUserData);
+          refreshAllViews();
+        }
+      }
+
+      if (wrapupBanner && wrapupSummary && rolloverSlotsEl) {
+        wrapupBanner.classList.remove("hidden");
+        wrapupSummary.textContent = `Completed ${doneCount}/${nodes.length} steps (+${partialGain}% mastery) · ~${remainingMins} min remaining`;
+        rolloverSlotsEl.innerHTML = freeSlots
+          .map(
+            (sl, idx) => `
+              <button
+                type="button"
+                class="ghost-btn conflict-slot-btn rollover-slot-btn"
+                data-roll-date="${escapeHtml(sl.date)}"
+                data-roll-start="${escapeHtml(sl.start)}"
+                data-roll-end="${escapeHtml(sl.end)}"
+              >
+                ${idx === 0 ? "Roll remaining " + remainingMins + "m → " : "Or: "}${escapeHtml(sl.date)} ${escapeHtml(sl.start)}–${escapeHtml(sl.end)}
+              </button>
+            `
+          )
+          .join("");
+      }
+    }
+
+    function stopTimerLoop(restoreTitle = true) {
+      if (tickInterval) {
+        clearInterval(tickInterval);
+        tickInterval = null;
+      }
+      if (restoreTitle) document.title = ORIGINAL_TITLE;
+    }
+
+    function renderTimerUI() {
+      const t = currentUserData.activeTimer;
+      if (!t) {
+        if (timerReadout) timerReadout.textContent = "25:00";
+        if (timerToggleBtn) timerToggleBtn.textContent = "Start";
+        if (miniTimerPill) miniTimerPill.classList.add("hidden");
+        document.title = ORIGINAL_TITLE;
+        return;
+      }
+      const leftMs = t.running ? Math.max(0, t.endAt - Date.now()) : Math.max(0, t.remainingMs || 0);
+      const clock = formatClock(leftMs);
+      if (timerReadout) timerReadout.textContent = clock;
+      if (timerToggleBtn) timerToggleBtn.textContent = t.running ? "Pause" : "Start";
+
+      if (t.running) {
+        document.title = `${clock} · ${t.topic} — StudyOS`;
+        if (miniTimerPill && miniTimerText) {
+          miniTimerPill.classList.toggle("hidden", !backdrop.classList.contains("hidden"));
+          miniTimerText.textContent = `${clock} · ${t.topic}`;
+        }
+        if (leftMs <= 0) {
+          t.running = false;
+          t.remainingMs = 0;
+          saveUserData(activeUserId, currentUserData);
+          stopTimerLoop(true);
+          playGentleChime();
+          triggerSessionWrapUp();
+        }
+      } else {
+        document.title = ORIGINAL_TITLE;
+        if (miniTimerPill) miniTimerPill.classList.add("hidden");
+      }
+    }
+
+    function startTimerLoop() {
+      stopTimerLoop(false);
+      tickInterval = setInterval(renderTimerUI, 250);
+      renderTimerUI();
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && currentUserData.activeTimer?.running) {
+        renderTimerUI();
+      }
+    });
+
+    function renderFlowchartNodes() {
+      if (!nodesContainer || !currentFlowchart) return;
+      const nodes = currentFlowchart.nodes || [];
+      const edges = currentFlowchart.edges || [];
+
+      nodesContainer.innerHTML = nodes
+        .map((n, idx) => {
+          const weakPrereq =
+            n.step_type === "prereq" &&
+            activeTopics.some((t) => t.score < 50 && n.title.toLowerCase().includes(t.name.toLowerCase()));
+          const edge = edges.find((e) => e.from === n.id);
+          const arrowHtml =
+            idx < nodes.length - 1
+              ? `<div class="fc-edge-arrow">↓ ${escapeHtml(edge?.label || "next")}</div>`
+              : "";
+          const checkQ = n.self_check_question
+            ? `<details style="font-size:0.76rem;color:var(--text-body);"><summary style="cursor:pointer;color:var(--accent);">Self-Check Question</summary><p style="margin:6px 0 0;">${escapeHtml(n.self_check_question)}</p></details>`
+            : "";
+
+          return `
+            <div class="fc-node-card ${weakPrereq ? "is-weak-prereq" : ""} ${n.done ? "is-done" : ""}">
+              <div class="fc-node-top">
+                <span class="fc-node-left">
+                  <input type="checkbox" class="fc-node-check" data-node-id="${escapeHtml(n.id)}" ${n.done ? "checked" : ""} />
+                  <span class="fc-step-pill">${escapeHtml(n.step_type)}</span>
+                  <span class="fc-node-title">${escapeHtml(n.title)}</span>
+                </span>
+                <span class="fc-node-mins">${n.est_minutes || 10}m</span>
+              </div>
+              <p class="fc-node-summary">${escapeHtml(n.summary)}</p>
+              <ul class="fc-action-list">
+                ${(n.action_items || []).map((a) => `<li>${escapeHtml(a)}</li>`).join("")}
+              </ul>
+              ${checkQ}
+            </div>
+            ${arrowHtml}
+          `;
+        })
+        .join("");
+    }
+
+    async function loadAndRenderFlowchart(ctx, forceRegen = false) {
+      activeCtx = ctx;
+      if (metaEl) metaEl.textContent = `${ctx.subject} • ${ctx.mastery}% Mastery`;
+      if (titleEl) titleEl.textContent = `Study Flowchart: ${ctx.topic}`;
+      if (wrapupBanner) wrapupBanner.classList.add("hidden");
+
+      const cacheKey = getCacheKey(ctx.subject, ctx.topic);
+      if (!currentUserData.flowcharts) currentUserData.flowcharts = {};
+
+      if (!forceRegen && currentUserData.flowcharts[cacheKey]) {
+        currentFlowchart = currentUserData.flowcharts[cacheKey];
+        renderFlowchartNodes();
+      } else {
+        if (nodesContainer) {
+          nodesContainer.innerHTML = `<div class="info-empty">Generating tailored study flowchart...</div>`;
+        }
+        try {
+          const res = await fetch("/api/topic-flowchart", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(ctx)
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          currentFlowchart = await res.json();
+          currentUserData.flowcharts[cacheKey] = currentFlowchart;
+          if (activeUserId) saveUserData(activeUserId, currentUserData);
+          renderFlowchartNodes();
+        } catch (err) {
+          if (nodesContainer) {
+            nodesContainer.innerHTML = `<div class="info-empty">Failed to load flowchart: ${escapeHtml(err.message)}</div>`;
+          }
+        }
+      }
+
+      if (!currentUserData.activeTimer || currentUserData.activeTimer.topic !== ctx.topic) {
+        const uncheckedMins = (currentFlowchart?.nodes || [])
+          .filter((n) => !n.done)
+          .reduce((s, n) => s + Number(n.est_minutes || 10), 0);
+        const initMins = Math.min(60, Math.max(15, uncheckedMins || 25));
+        currentUserData.activeTimer = {
+          blockId: ctx.blockId || null,
+          subject: ctx.subject,
+          topic: ctx.topic,
+          endAt: null,
+          remainingMs: initMins * 60 * 1000,
+          running: false
+        };
+        if (activeUserId) saveUserData(activeUserId, currentUserData);
+      }
+      renderTimerUI();
+      backdrop.classList.remove("hidden");
+    }
+
+    openFlowchartHelper = (ctx) => loadAndRenderFlowchart(ctx, false);
+
+    if (nodesContainer) {
+      nodesContainer.addEventListener("change", (e) => {
+        const cb = e.target.closest(".fc-node-check");
+        if (!cb || !currentFlowchart || !activeCtx) return;
+        const node = (currentFlowchart.nodes || []).find((n) => n.id === cb.dataset.nodeId);
+        if (node) {
+          node.done = cb.checked;
+          currentUserData.flowcharts[getCacheKey(activeCtx.subject, activeCtx.topic)] = currentFlowchart;
+          if (activeUserId) saveUserData(activeUserId, currentUserData);
+          renderFlowchartNodes();
+        }
+      });
+    }
+
+    presetBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!currentUserData.activeTimer) return;
+        const mins = Number(btn.dataset.mins || 25);
+        currentUserData.activeTimer.running = false;
+        currentUserData.activeTimer.remainingMs = mins * 60 * 1000;
+        currentUserData.activeTimer.endAt = null;
+        if (activeUserId) saveUserData(activeUserId, currentUserData);
+        stopTimerLoop(true);
+        renderTimerUI();
+      });
+    });
+
+    if (timerToggleBtn) {
+      timerToggleBtn.addEventListener("click", () => {
+        const t = currentUserData.activeTimer;
+        if (!t) return;
+        if (t.running) {
+          t.remainingMs = Math.max(0, t.endAt - Date.now());
+          t.running = false;
+          t.endAt = null;
+          stopTimerLoop(true);
+        } else {
+          t.endAt = Date.now() + Math.max(1000, t.remainingMs || 25 * 60 * 1000);
+          t.running = true;
+          startTimerLoop();
+        }
+        if (activeUserId) saveUserData(activeUserId, currentUserData);
+        renderTimerUI();
+      });
+    }
+
+    if (timerAdd5Btn) {
+      timerAdd5Btn.addEventListener("click", () => {
+        const t = currentUserData.activeTimer;
+        if (!t) return;
+        if (t.running) t.endAt += 5 * 60 * 1000;
+        else t.remainingMs = (t.remainingMs || 0) + 5 * 60 * 1000;
+        if (activeUserId) saveUserData(activeUserId, currentUserData);
+        renderTimerUI();
+      });
+    }
+
+    if (timerFinishBtn) {
+      timerFinishBtn.addEventListener("click", () => {
+        if (currentUserData.activeTimer) {
+          currentUserData.activeTimer.running = false;
+          currentUserData.activeTimer.remainingMs = 0;
+          if (activeUserId) saveUserData(activeUserId, currentUserData);
+        }
+        stopTimerLoop(true);
+        renderTimerUI();
+        triggerSessionWrapUp();
+      });
+    }
+
+    if (rolloverSlotsEl) {
+      rolloverSlotsEl.addEventListener("click", (e) => {
+        const btn = e.target.closest(".rollover-slot-btn");
+        if (!btn || !activeCtx || !activeUserId) return;
+        const rDate = btn.dataset.rollDate;
+        const rStart = btn.dataset.rollStart;
+        const rEnd = btn.dataset.rollEnd;
+        currentUserData.deadlines.push({
+          id: `dl_roll_${Date.now()}`,
+          title: `Continue: ${activeCtx.topic}`,
+          subjectId: null,
+          dueDate: rDate,
+          time: `${rStart}–${rEnd}`,
+          time_label: `${rStart}–${rEnd}`,
+          type: "STUDY",
+          weight: activeCtx.subject,
+          itemType: "event",
+          startTime: rStart,
+          endTime: rEnd,
+          hasExplicitTime: true,
+          badgeLabel: "STUDY",
+          source_type: "rollover"
+        });
+        customEntries.deadlines = currentUserData.deadlines;
+        saveUserData(activeUserId, currentUserData);
+        refreshAllViews();
+        backdrop.classList.add("hidden");
+        showToast(`✓ Rolled remaining study to ${rDate} ${rStart}–${rEnd}.`);
+      });
+    }
+
+    if (completeSessionBtn) {
+      completeSessionBtn.addEventListener("click", () => {
+        if (!activeCtx || !activeUserId) return;
+        const tIdx = currentUserData.topics.findIndex(
+          (t) => t.name.toLowerCase() === activeCtx.topic.toLowerCase()
+        );
+        if (tIdx >= 0) {
+          currentUserData.topics[tIdx].score = Math.min(100, Number(currentUserData.topics[tIdx].score || 50) + 15);
+          customEntries.topics = currentUserData.topics;
+        }
+        if (currentUserData.activeTimer) {
+          currentUserData.activeTimer.running = false;
+          currentUserData.activeTimer.remainingMs = 0;
+        }
+        stopTimerLoop(true);
+        saveUserData(activeUserId, currentUserData);
+        refreshAllViews();
+        backdrop.classList.add("hidden");
+        showToast(`✓ Completed ${activeCtx.topic} (+15% mastery)!`);
+      });
+    }
+
+    if (copyMermaidBtn) {
+      copyMermaidBtn.addEventListener("click", async () => {
+        if (!currentFlowchart?.mermaid_code) return;
+        try {
+          await navigator.clipboard.writeText(currentFlowchart.mermaid_code);
+          showToast("✓ Copied Mermaid flowchart.");
+        } catch {
+          showToast("⚠️ Could not copy Mermaid code.");
+        }
+      });
+    }
+
+    if (regenBtn) {
+      regenBtn.addEventListener("click", () => {
+        if (activeCtx) loadAndRenderFlowchart(activeCtx, true);
+      });
+    }
+
+    if (miniTimerPill) {
+      miniTimerPill.addEventListener("click", () => {
+        if (activeCtx) {
+          backdrop.classList.remove("hidden");
+          miniTimerPill.classList.add("hidden");
+        }
+      });
+    }
+
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => {
+        backdrop.classList.add("hidden");
+        renderTimerUI();
+      });
+    }
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) {
+        backdrop.classList.add("hidden");
+        renderTimerUI();
+      }
+    });
+
+    if (currentUserData.activeTimer?.running) {
+      activeCtx = {
+        blockId: currentUserData.activeTimer.blockId,
+        subject: currentUserData.activeTimer.subject,
+        topic: currentUserData.activeTimer.topic,
+        mastery: 50
+      };
+      startTimerLoop();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Bootstrap
   // ---------------------------------------------------------------------------
   document.addEventListener("DOMContentLoaded", () => {
@@ -5447,6 +6573,9 @@
     initTelegramModal();
     initBlockModal();
     initConflictModal();
+    initGradesAndSyllabusModal();
+    initPrepareForTestModal();
+    initStudyFlowchartModal();
     initResetButton();
 
     if (activeUser) {

@@ -286,12 +286,11 @@
             </button>
             <button
               type="button"
-              id="cram-mode-toggle"
-              class="planner-btn cram-toggle-btn"
-              aria-pressed="false"
+              id="prepare-test-btn"
+              class="planner-btn planner-btn-accent"
+              aria-haspopup="dialog"
             >
-              <span class="status-dot dot-red" aria-hidden="true"></span>
-              Cram Mode (72h Triage)
+              Prepare for Test
             </button>
             <button type="button" id="clear-plan-btn" class="planner-btn">
               Clear Auto-Planned
@@ -310,15 +309,6 @@
               aria-label="Upload timetable PDF or image"
             />
           </div>
-        </div>
-
-        <!-- Cram Mode "Focus Only On These" Banner -->
-        <div id="cram-focus-banner" class="cram-focus-banner hidden" role="region" aria-label="72h Triage Focus">
-          <div class="cram-banner-head">
-            <span class="status-dot dot-red" aria-hidden="true"></span>
-            <span class="cram-banner-title">Focus Only On These (Next 72h)</span>
-          </div>
-          <div id="cram-focus-list" class="cram-focus-list"></div>
         </div>
 
         <!-- Weekly View -->
@@ -403,6 +393,9 @@
                 <span class="panel-badge">Cross-Subject DAG</span>
               </div>
               <div class="panel-actions">
+                <button type="button" id="kg-upload-btn" class="planner-btn" aria-haspopup="dialog">
+                  Upload Grades &amp; Syllabus
+                </button>
                 <button type="button" class="expand-btn" data-target="graph" aria-expanded="false">
                   Expand
                 </button>
@@ -470,7 +463,16 @@
               Topics scoring below 65% or resting on fragile foundations (&lt;65% prerequisite), sorted by diagnostic severity.
             </p>
           </div>
-          <div id="gap-summary-badge" class="gap-summary-badge"></div>
+          <div class="gap-header-actions">
+            <div class="segmented-control" role="tablist" aria-label="Sort Gap Finder">
+              <button type="button" id="gap-sort-leverage" class="seg-btn active" data-gap-sort="leverage">Sort: Ripple Leverage</button>
+              <button type="button" id="gap-sort-mastery" class="seg-btn" data-gap-sort="mastery">Lowest Mastery</button>
+            </div>
+            <button type="button" id="gap-upload-btn" class="planner-btn" aria-haspopup="dialog">
+              Upload Grades &amp; Syllabus
+            </button>
+            <div id="gap-summary-badge" class="gap-summary-badge"></div>
+          </div>
         </div>
 
         <div id="gap-cards-list" class="gap-cards-list"></div>
@@ -894,6 +896,24 @@
           </div>
         </div>
 
+        <div id="edit-confidence-wrap" class="form-field hidden">
+          <span class="form-label">1-Tap Topic Confidence (1 = Lost, 5 = Solid)</span>
+          <div id="block-confidence-meter" class="confidence-meter">
+            <button type="button" class="conf-dot-btn" data-conf="1" title="1 — Totally Lost">1</button>
+            <button type="button" class="conf-dot-btn" data-conf="2" title="2 — Shaky">2</button>
+            <button type="button" class="conf-dot-btn" data-conf="3" title="3 — Okay">3</button>
+            <button type="button" class="conf-dot-btn" data-conf="4" title="4 — Good">4</button>
+            <button type="button" class="conf-dot-btn" data-conf="5" title="5 — Solid">5</button>
+          </div>
+          <input
+            type="text"
+            id="block-confidence-topic-input"
+            class="frost-input hidden"
+            placeholder="Which topic felt shaky? (Press Enter to save)"
+            maxlength="80"
+          />
+        </div>
+
         <div class="form-row-2">
           <div class="form-field">
             <label for="duplicate-block-day" class="form-label">Duplicate to Day</label>
@@ -907,7 +927,8 @@
               <option value="sun">Sunday</option>
             </select>
           </div>
-          <div class="form-field" style="justify-content: flex-end;">
+          <div class="form-field" style="justify-content: flex-end; gap: 6px; flex-direction: row; align-items: flex-end;">
+            <button type="button" id="open-block-flowchart-btn" class="planner-btn planner-btn-accent hidden">Study Flowchart</button>
             <button type="button" id="duplicate-block-btn" class="ghost-btn">Duplicate to Day</button>
           </div>
         </div>
@@ -1100,6 +1121,147 @@
       </div>
     </div>
   </div>
+
+  <!-- Upload Grades & Syllabus Modal -->
+  <div id="grades-syllabus-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gs-modal-title">
+    <div id="grades-syllabus-modal" class="add-modal modal-wide">
+      <div class="modal-header">
+        <div>
+          <span class="onb-step-badge">Academic Gap Analyzer</span>
+          <h3 id="gs-modal-title" class="modal-title">Upload Grades &amp; Syllabus</h3>
+        </div>
+        <button type="button" id="gs-modal-close" class="modal-close-btn" aria-label="Close modal">×</button>
+      </div>
+
+      <form id="form-grades-syllabus" class="modal-form" novalidate>
+        <div class="tg-method-card">
+          <div class="tg-method-title">1. Test Grades / Scores (Optional)</div>
+          <input type="file" id="gs-grades-file" accept=".pdf,image/*" class="frost-input" />
+          <textarea id="gs-grades-text" class="frost-input tt-paste-area" rows="3" placeholder="Or paste marks, e.g. Unit 2: 6/20, Pointers: 3/10, Matrices: 52%"></textarea>
+        </div>
+
+        <div class="tg-method-card">
+          <div class="tg-method-title">2. Test / Subject Syllabus (Optional)</div>
+          <input type="file" id="gs-syllabus-file" accept=".pdf,image/*" class="frost-input" />
+          <textarea id="gs-syllabus-text" class="frost-input tt-paste-area" rows="3" placeholder="Or paste unit-wise syllabus topics..."></textarea>
+        </div>
+
+        <div id="gs-modal-status" class="tg-polling-status hidden" role="status"></div>
+
+        <div class="modal-footer">
+          <button type="button" id="gs-cancel-btn" class="ghost-btn">Cancel</button>
+          <button type="submit" id="gs-analyze-btn" class="planner-btn planner-btn-primary">Analyze &amp; Map Gaps</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Prepare for Test Modal -->
+  <div id="prep-plan-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="prep-modal-title">
+    <div id="prep-plan-modal" class="add-modal modal-wide">
+      <div class="modal-header">
+        <div>
+          <span class="onb-step-badge">Smart Exam Prep</span>
+          <h3 id="prep-modal-title" class="modal-title">Prepare for Test</h3>
+        </div>
+        <button type="button" id="prep-modal-close" class="modal-close-btn" aria-label="Close modal">×</button>
+      </div>
+
+      <div class="tg-modal-body">
+        <div class="tg-method-card">
+          <div class="tg-method-title">Step 1 — Upcoming Exams &amp; Syllabus</div>
+          <div id="prep-exams-checklist" class="prep-exams-checklist"></div>
+          <textarea id="prep-extra-syllabus" class="frost-input tt-paste-area" rows="2" placeholder="Optional: paste extra exam syllabus or topics..."></textarea>
+        </div>
+
+        <div class="tg-method-card">
+          <div class="tg-method-title">Step 2 — Prep Constraints</div>
+          <div class="form-row-2">
+            <div class="form-field">
+              <label for="prep-cap-weekday" class="form-label">College Day Cap (hrs/day)</label>
+              <input type="number" id="prep-cap-weekday" class="frost-input" min="1" max="10" value="3" />
+            </div>
+            <div class="form-field">
+              <label for="prep-cap-weekend" class="form-label">Weekend / Holiday Cap (hrs/day)</label>
+              <input type="number" id="prep-cap-weekend" class="frost-input" min="1" max="14" value="6" />
+            </div>
+          </div>
+          <label class="checkbox-inline-row">
+            <input type="checkbox" id="prep-reserve-24h" checked />
+            <span>Reserve final 24h before each exam for Revision &amp; Active Recall</span>
+          </label>
+        </div>
+
+        <div id="prep-preview-wrap" class="tg-method-card hidden">
+          <div id="prep-preview-summary" class="tg-method-title">Generated Study Plan</div>
+          <div id="prep-preview-list" class="prep-preview-list"></div>
+        </div>
+
+        <div id="prep-modal-status" class="tg-polling-status hidden" role="status"></div>
+
+        <div class="modal-footer">
+          <button type="button" id="prep-cancel-btn" class="ghost-btn">Cancel</button>
+          <button type="button" id="prep-generate-btn" class="planner-btn planner-btn-primary">Generate Prep Plan</button>
+          <button type="button" id="prep-apply-btn" class="planner-btn planner-btn-accent hidden">Apply to Calendar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Topic Study Flowchart & Focus Timer Drawer/Modal -->
+  <div id="flowchart-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="fc-modal-title">
+    <div id="flowchart-modal" class="add-modal modal-wide flowchart-modal">
+      <div class="modal-header">
+        <div>
+          <span id="fc-modal-meta" class="onb-step-badge">Study Flowchart</span>
+          <h3 id="fc-modal-title" class="modal-title">Topic Study Sequence</h3>
+        </div>
+        <button type="button" id="fc-modal-close" class="modal-close-btn" aria-label="Close modal">×</button>
+      </div>
+
+      <!-- Focus Timer Bar -->
+      <div class="fc-timer-bar">
+        <div class="fc-timer-left">
+          <span id="fc-timer-readout" class="fc-timer-readout">25:00</span>
+          <div class="fc-timer-presets">
+            <button type="button" class="mini-preset-btn" data-mins="15">15m</button>
+            <button type="button" class="mini-preset-btn" data-mins="25">25m</button>
+            <button type="button" class="mini-preset-btn" data-mins="45">45m</button>
+            <button type="button" class="mini-preset-btn" data-mins="60">60m</button>
+          </div>
+        </div>
+        <div class="fc-timer-actions">
+          <button type="button" id="fc-timer-toggle-btn" class="planner-btn planner-btn-primary">Start</button>
+          <button type="button" id="fc-timer-add5-btn" class="ghost-btn">+5m</button>
+          <button type="button" id="fc-timer-finish-btn" class="ghost-btn">Finish Session</button>
+        </div>
+      </div>
+
+      <!-- Session Wrap-Up / Auto-Rollover Banner -->
+      <div id="fc-wrapup-banner" class="fc-wrapup-banner hidden">
+        <div id="fc-wrapup-summary" class="fc-wrapup-summary"></div>
+        <div id="fc-rollover-slots" class="fc-rollover-slots"></div>
+      </div>
+
+      <div id="fc-nodes-container" class="fc-nodes-container"></div>
+
+      <div class="modal-footer block-modal-footer">
+        <div class="onb-footer-right">
+          <button type="button" id="fc-copy-mermaid-btn" class="ghost-btn">Copy Mermaid</button>
+          <button type="button" id="fc-regen-btn" class="ghost-btn">Regenerate</button>
+        </div>
+        <button type="button" id="fc-complete-session-btn" class="planner-btn planner-btn-primary">
+          Complete Session (+15% Mastery)
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Mini-Timer Pill -->
+  <button type="button" id="floating-mini-timer" class="floating-mini-timer hidden" title="Return to Study Flowchart">
+    <span class="status-dot dot-cyan" aria-hidden="true"></span>
+    <span id="floating-timer-text">25:00 · Study</span>
+  </button>
 
   <!-- Toast Notification -->
   <div id="studyos-toast" class="studyos-toast hidden" role="status" aria-live="polite"></div>

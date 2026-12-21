@@ -33,6 +33,13 @@ class _FakeConn:
         if q == "SELECT 1":
             return _FakeResult([{"?column?": 1}])
 
+        if q.startswith("DELETE FROM CONFIDENCE_LOGS"):
+            if params:
+                code = str(params[0])
+                self.store["confidence_logs"] = [c for c in self.store["confidence_logs"] if c.get("link_code") != code]
+            else:
+                self.store["confidence_logs"].clear()
+            return _FakeResult()
         if q.startswith("DELETE FROM STUDY_ATTENDANCE"):
             if params and "LOWER(SUBJECT)" in q:
                 code, subj = str(params[0]), str(params[1]).lower()
@@ -114,6 +121,16 @@ class _FakeConn:
                 ]
                 return _FakeResult(matches[:1])
             return _FakeResult(self.store["topics"])
+
+        if "FROM CONFIDENCE_LOGS" in q and q.startswith("SELECT"):
+            if "WHERE ID =" in q and len(params) == 2:
+                lid, code = int(params[0]), str(params[1])
+                matches = [c for c in self.store["confidence_logs"] if c["id"] == lid and c.get("link_code") == code]
+                return _FakeResult(matches[:1])
+            if params:
+                code = str(params[0])
+                return _FakeResult([c for c in self.store["confidence_logs"] if c.get("link_code") == code])
+            return _FakeResult(self.store["confidence_logs"])
 
         if "FROM STUDY_ATTENDANCE" in q and q.startswith("SELECT"):
             if params:
@@ -200,6 +217,20 @@ class _FakeConn:
             }
             self.store["topics"] = [t for t in self.store["topics"] if t["id"] != tid]
             self.store["topics"].append(row)
+            return _FakeResult([row])
+
+        if q.startswith("INSERT INTO CONFIDENCE_LOGS"):
+            code, subj, topic, conf, note = params[:5]
+            row = {
+                "id": len(self.store["confidence_logs"]) + 1,
+                "link_code": code,
+                "subject": subj,
+                "topic": topic,
+                "confidence": conf,
+                "note": note,
+                "source": "telegram",
+            }
+            self.store["confidence_logs"].append(row)
             return _FakeResult([row])
 
         if q.startswith("INSERT INTO STUDY_ATTENDANCE"):
@@ -306,6 +337,7 @@ class _FakePool:
             "snapshots": [],
             "chat_history": [],
             "attendance": [],
+            "confidence_logs": [],
         }
 
     @contextmanager
@@ -693,3 +725,101 @@ def test_omni_parse_conflicts_and_acknowledge(monkeypatch):
     ev_id = body["events"][0]["id"]
     ack = client.post("/api/acknowledge-conflict", json={"code": "STUDY-OMNI", "ids": [ev_id]})
     assert ack.status_code == 200
+
+
+def test_analyze_gaps_prep_plan_flowchart_and_confidence(monkeypatch):
+    fake_pool = _FakePool()
+    monkeypatch.setattr(app_module, "pool", fake_pool)
+    monkeypatch.setattr(app_module, "send_telegram_reply", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_module, "_answer_callback_query", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_module, "_edit_telegram_message", lambda *_args, **_kwargs: None)
+
+    # 1. analyze-gaps
+    monkeypatch.setattr(
+        app_module,
+        "call_ai_json",
+        lambda *_args, **_kwargs: (
+            {
+                "subjects": [{"id": "subj_c", "name": "C Programming", "code": "CS101", "average_score": 40}],
+                "topics": [
+                    {
+                        "id": "topic_ptr",
+                        "subject": "C Programming",
+                        "unit": "Unit 3",
+                        "name": "Pointers",
+                        "mastery": 30,
+                        "status": "critical",
+                        "gap_reason": "Inferred from Unit 3 score",
+                        "estimated_hours": 3.0,
+                        "prerequisites": [],
+                    }
+                ],
+                "edges": [],
+            },
+            "Groq",
+        ),
+    )
+    gap_res = client.post("/api/analyze-gaps", json={"grades_text": "Unit 3: 30%", "syllabus_text": "Unit 3: Pointers"})
+    assert gap_res.status_code == 200
+    assert gap_res.json()["topics"][0]["name"] == "Pointers"
+
+    # 2. generate-prep-plan (with deterministic fallback)
+    monkeypatch.setattr(app_module, "call_ai_json", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+    prep_res = client.post(
+        "/api/generate-prep-plan",
+        json={
+            "exams": [{"title": "C Exam", "due_date": "2026-12-26"}],
+            "topics": [{"name": "Pointers", "subject": "C Programming", "mastery": 30, "leverageScore": 140}],
+            "free_windows": [{"date": "2026-12-22", "start_time": "18:00", "end_time": "21:00"}],
+        },
+    )
+    assert prep_res.status_code == 200
+    assert len(prep_res.json()["prep_blocks"]) >= 1
+
+    # 3. topic-flowchart (with deterministic fallback)
+    fc_res = client.post("/api/topic-flowchart", json={"subject": "C Programming", "topic": "Pointers", "mastery": 30})
+    assert fc_res.status_code == 200
+    assert len(fc_res.json()["nodes"]) >= 5
+
+    # 4. Telegram log_confidence + fixgap callback
+    client.post("/api/telegram", json={"message": {"chat": {"id": 888}, "text": "/connect STUDY-CONF"}})
+    monkeypatch.setattr(
+        app_module,
+        "call_ai_json",
+        lambda *_args, **_kwargs: (
+            {
+                "action": "log_confidence",
+                "target_id": None,
+                "title": "Three-Phase AC",
+                "subject": "Basic Electrical",
+                "item_type": None,
+                "date": None,
+                "start_time": None,
+                "end_time": None,
+                "has_explicit_time": False,
+                "confidence": 2,
+                "note": "Confused in today's lecture",
+                "inferred_from": None,
+                "needs_clarification": False,
+                "clarification_options": [],
+                "reply_text": None,
+                "schedule_items": [],
+                "exams": [],
+            },
+            "Groq",
+        ),
+    )
+    conf_res = client.post(
+        "/api/telegram",
+        json={"message": {"chat": {"id": 888}, "text": "didn't understand three-phase AC in today's lecture"}},
+    )
+    assert conf_res.status_code == 200
+    assert len(fake_pool.store["confidence_logs"]) == 1
+    log_id = fake_pool.store["confidence_logs"][0]["id"]
+
+    fix_res = client.post(
+        "/api/telegram",
+        json={"callback_query": {"id": "cb_fix", "data": f"fixgap:{log_id}", "message": {"chat": {"id": 888}, "message_id": 12}}},
+    )
+    assert fix_res.status_code == 200
+    assert any("Fix Gap: Three-Phase AC" in d["title"] for d in fake_pool.store["deadlines"])
