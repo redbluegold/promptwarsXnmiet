@@ -1159,6 +1159,103 @@ def _parse_explicit_times(text: str) -> tuple[str | None, str | None, bool]:
     return None, None, False
 
 
+def _extract_date_from_text(text: str, today_ist: date) -> date | None:
+    """Extract a calendar date from ISO, natural month/day, numeric, or relative text."""
+    raw = str(text or "").strip()
+    if not raw or raw.lower() in {"null", "none", "n/a"}:
+        return None
+    low = raw.lower()
+
+    # 1. Explicit ISO date: YYYY-MM-DD (also handles trailing T... timestamp)
+    iso_m = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})(?:[tT\s].*)?\b", raw)
+    if iso_m:
+        try:
+            return date(int(iso_m.group(1)), int(iso_m.group(2)), int(iso_m.group(3)))
+        except ValueError:
+            pass
+
+    # 2. Day + Month (+ optional Year): "25th December", "25 Dec", "27th dec 2026"
+    dm_m = re.search(
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+"
+        r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+        r"sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"(?:\s*,?\s*(\d{4}))?\b",
+        low,
+    )
+    if dm_m:
+        resolved = _resolve_month_day(
+            _MONTH_MAP[dm_m.group(2)],
+            int(dm_m.group(1)),
+            dm_m.group(3),
+            today_ist,
+        )
+        if resolved:
+            return resolved
+
+    # 3. Month + Day (+ optional Year): "Dec 25", "December 25th, 2026"
+    md_m = re.search(
+        r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+        r"sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+"
+        r"(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b",
+        low,
+    )
+    if md_m:
+        resolved = _resolve_month_day(
+            _MONTH_MAP[md_m.group(1)],
+            int(md_m.group(2)),
+            md_m.group(3),
+            today_ist,
+        )
+        if resolved:
+            return resolved
+
+    # 4. Numeric DD/MM or DD-MM-YYYY
+    num_m = re.search(r"\b(\d{1,2})[/\-](\d{1,2})(?:[/\-](\d{2,4}))?\b", raw)
+    if num_m:
+        d_val = int(num_m.group(1))
+        m_val = int(num_m.group(2))
+        y_raw = num_m.group(3)
+        if y_raw and len(y_raw) == 2:
+            y_raw = f"20{y_raw}"
+        if 1 <= m_val <= 12 and 1 <= d_val <= 31:
+            resolved = _resolve_month_day(m_val, d_val, y_raw, today_ist)
+            if resolved:
+                return resolved
+
+    # 5. Relative keywords: day after tomorrow, tomorrow, today, next <weekday>
+    if "day after tomorrow" in low:
+        return today_ist + timedelta(days=2)
+    if "tomorrow" in low:
+        return today_ist + timedelta(days=1)
+    if "today" in low:
+        return today_ist
+
+    wd_m = re.search(
+        r"\b(?:next|this)\s+(monday|mon|tuesday|tues?|wednesday|wed|thursday|thu(?:r|rs)?|"
+        r"friday|fri|saturday|sat|sunday|sun)\b",
+        low,
+    )
+    if wd_m:
+        target_wd = _WEEKDAY_MAP[wd_m.group(1)]
+        delta = (target_wd - today_ist.weekday()) % 7
+        if delta == 0:
+            delta = 7
+        return today_ist + timedelta(days=delta)
+
+    return None
+
+
+def _normalize_due_date(raw_date: str, today_ist: date) -> str:
+    """Normalize a date string to YYYY-MM-DD anchored to today_ist, or '' if invalid/empty."""
+    cleaned = str(raw_date or "").strip()
+    if not cleaned or cleaned.lower() in {"null", "none", "n/a"}:
+        return ""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[tT].*", cleaned):
+        cleaned = cleaned[:10]
+    parsed = _extract_date_from_text(cleaned, today_ist)
+    return parsed.isoformat() if parsed else ""
+
+
 def smart_fallback_deadline(text: str, today_ist: date) -> dict[str, Any]:
     """Deterministic regex date, time, item_type, and subject parser anchored to IST today."""
     cleaned = re.sub(r"^deadline\s*:\s*", "", text, flags=re.IGNORECASE).strip()
@@ -1170,85 +1267,7 @@ def smart_fallback_deadline(text: str, today_ist: date) -> dict[str, Any]:
         if len(parts) >= 2 and not re.search(r"\d{4}-\d{2}-\d{2}", parts[1]):
             pipe_subject = parts[1]
 
-    due_date_obj: date | None = None
-    low = text.lower()
-
-    # 1. Explicit ISO date: YYYY-MM-DD
-    iso_m = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text)
-    if iso_m:
-        try:
-            due_date_obj = date(int(iso_m.group(1)), int(iso_m.group(2)), int(iso_m.group(3)))
-        except ValueError:
-            due_date_obj = None
-
-    # 2. Day + Month (+ optional Year): "25th December", "25 Dec", "27th dec 2026"
-    if due_date_obj is None:
-        dm_m = re.search(
-            r"\b(\d{1,2})(?:st|nd|rd|th)?\s+"
-            r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
-            r"sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-            r"(?:\s*,?\s*(\d{4}))?\b",
-            low,
-        )
-        if dm_m:
-            due_date_obj = _resolve_month_day(
-                _MONTH_MAP[dm_m.group(2)],
-                int(dm_m.group(1)),
-                dm_m.group(3),
-                today_ist,
-            )
-
-    # 3. Month + Day (+ optional Year): "Dec 25", "December 25th, 2026"
-    if due_date_obj is None:
-        md_m = re.search(
-            r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
-            r"sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+"
-            r"(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b",
-            low,
-        )
-        if md_m:
-            due_date_obj = _resolve_month_day(
-                _MONTH_MAP[md_m.group(1)],
-                int(md_m.group(2)),
-                md_m.group(3),
-                today_ist,
-            )
-
-    # 4. Numeric DD/MM or DD-MM-YYYY
-    if due_date_obj is None:
-        num_m = re.search(r"\b(\d{1,2})[/\-](\d{1,2})(?:[/\-](\d{2,4}))?\b", text)
-        if num_m:
-            d_val = int(num_m.group(1))
-            m_val = int(num_m.group(2))
-            y_raw = num_m.group(3)
-            if y_raw and len(y_raw) == 2:
-                y_raw = f"20{y_raw}"
-            if 1 <= m_val <= 12 and 1 <= d_val <= 31:
-                due_date_obj = _resolve_month_day(m_val, d_val, y_raw, today_ist)
-
-    # 5. Relative keywords: day after tomorrow, tomorrow, today, next <weekday>
-    if due_date_obj is None:
-        if "day after tomorrow" in low:
-            due_date_obj = today_ist + timedelta(days=2)
-        elif "tomorrow" in low:
-            due_date_obj = today_ist + timedelta(days=1)
-        elif "today" in low:
-            due_date_obj = today_ist
-        else:
-            wd_m = re.search(
-                r"\b(?:next|this)\s+(monday|mon|tuesday|tues?|wednesday|wed|thursday|thu(?:r|rs)?|"
-                r"friday|fri|saturday|sat|sunday|sun)\b",
-                low,
-            )
-            if wd_m:
-                target_wd = _WEEKDAY_MAP[wd_m.group(1)]
-                delta = (target_wd - today_ist.weekday()) % 7
-                if delta == 0:
-                    delta = 7
-                due_date_obj = today_ist + timedelta(days=delta)
-
-    if due_date_obj is None:
-        due_date_obj = today_ist + timedelta(days=3)
+    due_date_obj = _extract_date_from_text(text, today_ist) or (today_ist + timedelta(days=3))
 
     subject = pipe_subject or _detect_subject_keyword(text)
     title_clean = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", cleaned).strip(" -|:,")
@@ -2117,8 +2136,8 @@ async def parse_timetable(
             continue
         ex_title = str(ex.get("title") or "").strip()
         ex_subj = str(ex.get("subject") or "").strip()
-        ex_due = _normalize_due_date(str(ex.get("due_date") or ""), today_ist)
-        if not ex_title:
+        ex_due = _normalize_due_date(str(ex.get("due_date") or ex.get("date") or ""), today_ist)
+        if not ex_title or not ex_due:
             continue
         ex_item_type = _classify_item_type(ex_title, ex.get("item_type"))
         raw_s = ex.get("start_time")
