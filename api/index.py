@@ -97,6 +97,10 @@ CREATE TABLE IF NOT EXISTS telegram_links (
 );
 
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS link_code TEXT;
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS item_type TEXT DEFAULT 'task';
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS start_time TEXT;
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS end_time TEXT;
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS has_explicit_time BOOLEAN DEFAULT FALSE;
 ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS link_code TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_study_topics_subject_id ON study_topics(subject_id);
@@ -521,7 +525,8 @@ def get_state(code: str = "") -> dict[str, Any]:
         subjects = conn.execute("SELECT * FROM study_subjects ORDER BY code").fetchall()
         topics = conn.execute("SELECT * FROM study_topics ORDER BY name").fetchall()
         deadlines = conn.execute(
-            "SELECT id, title, subject_id, due_date::text AS due_date, time_label, type, weight, completed "
+            "SELECT id, title, subject_id, due_date::text AS due_date, time_label, type, weight, completed, "
+            "COALESCE(item_type, 'task') AS item_type, start_time, end_time, COALESCE(has_explicit_time, FALSE) AS has_explicit_time "
             "FROM study_deadlines WHERE link_code = %s ORDER BY due_date ASC",
             (clean_code,),
         ).fetchall()
@@ -930,8 +935,93 @@ def _detect_subject_keyword(text: str) -> str:
     return "General"
 
 
-def smart_fallback_deadline(text: str, today_ist: date) -> dict[str, str]:
-    """Deterministic regex date and subject parser anchored to IST today."""
+_EVENT_KEYWORDS_RE = re.compile(
+    r"\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|presentation|practical|seminar|workshop|club|meeting)\b",
+    re.IGNORECASE,
+)
+_TASK_KEYWORDS_RE = re.compile(
+    r"\b(assignment|submission|submit|journal|homework|hw|form|upload|record)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_item_type(title: str, explicit_type: Any = None) -> str:
+    """Classify an item as 'event' (test/exam/viva/etc.) or 'task' (assignment/submission)."""
+    if isinstance(explicit_type, str) and explicit_type.strip().lower() in {"event", "task"}:
+        return explicit_type.strip().lower()
+    if _EVENT_KEYWORDS_RE.search(title):
+        return "event"
+    if _TASK_KEYWORDS_RE.search(title):
+        return "task"
+    return "task"
+
+
+def _to_24h(hour: int, minute: int, meridiem: str | None) -> str | None:
+    """Convert 12h/24h hour+minute+am/pm into HH:MM 24h string."""
+    if meridiem:
+        mer = meridiem.lower()
+        if hour < 1 or hour > 12 or minute < 0 or minute > 59:
+            return None
+        if mer == "am":
+            hour = 0 if hour == 12 else hour
+        elif mer == "pm":
+            hour = 12 if hour == 12 else hour + 12
+    elif hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _add_one_hour_24h(hhmm: str) -> str:
+    """Return HH:MM + 1 hour, capped at 23:59."""
+    h, m = map(int, hhmm.split(":"))
+    total = min(23 * 60 + 59, h * 60 + m + 60)
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _parse_explicit_times(text: str) -> tuple[str | None, str | None, bool]:
+    """Extract explicit start/end HH:MM 24h times or morning/afternoon windows from text."""
+    # 1. Explicit range: "10:00-11:00", "10:00–11:30", "2pm - 4pm", "10.30am to 11.30am"
+    range_m = re.search(
+        r"\b(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\s*(?:-|–|to)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\b",
+        text,
+        re.IGNORECASE,
+    )
+    if range_m:
+        h1, m1, mer1, h2, m2, mer2 = range_m.groups()
+        # Require at least one colon or meridiem so plain numbers like "1-2" don't false-trigger
+        if m1 or m2 or mer1 or mer2:
+            eff_mer1 = mer1 or mer2
+            s_t = _to_24h(int(h1), int(m1 or 0), eff_mer1)
+            e_t = _to_24h(int(h2), int(m2 or 0), mer2 or mer1)
+            if s_t and e_t and s_t < e_t:
+                return s_t, e_t, True
+
+    # 2. Single explicit time: "at 2pm", "2:30 pm", "14:00"
+    single_m = re.search(
+        r"\b(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)\b|\b(?:at\s+)(\d{1,2}):(\d{2})\b",
+        text,
+        re.IGNORECASE,
+    )
+    if single_m:
+        if single_m.group(1):
+            s_t = _to_24h(int(single_m.group(1)), int(single_m.group(2) or 0), single_m.group(3))
+        else:
+            s_t = _to_24h(int(single_m.group(4)), int(single_m.group(5)), None)
+        if s_t:
+            return s_t, _add_one_hour_24h(s_t), True
+
+    # 3. Morning / afternoon window keywords
+    low = text.lower()
+    if re.search(r"\bmorning\b", low):
+        return "09:00", "12:00", True
+    if re.search(r"\bafternoon\b", low):
+        return "13:00", "16:00", True
+
+    return None, None, False
+
+
+def smart_fallback_deadline(text: str, today_ist: date) -> dict[str, Any]:
+    """Deterministic regex date, time, item_type, and subject parser anchored to IST today."""
     cleaned = re.sub(r"^deadline\s*:\s*", "", text, flags=re.IGNORECASE).strip()
     pipe_subject: str | None = None
     if "|" in cleaned:
@@ -1023,10 +1113,17 @@ def smart_fallback_deadline(text: str, today_ist: date) -> dict[str, str]:
 
     subject = pipe_subject or _detect_subject_keyword(text)
     title_clean = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", cleaned).strip(" -|:,")
+    final_title = (title_clean or "Telegram Task")[:120]
+    item_type = _classify_item_type(text)
+    start_time, end_time, has_explicit_time = _parse_explicit_times(text)
     return {
-        "title": (title_clean or "Telegram Task")[:120],
+        "title": final_title,
         "subject": subject,
         "due_date": due_date_obj.isoformat(),
+        "item_type": item_type,
+        "start_time": start_time,
+        "end_time": end_time,
+        "has_explicit_time": has_explicit_time,
     }
 
 
@@ -1250,10 +1347,14 @@ def telegram_webhook(
     try:
         prompt = (
             f"Today's date in IST is {today_ist.isoformat()} ({now_ist.strftime('%A')}). "
-            "Extract any recurring class/lecture schedule items AND any exam/assignment deadlines from the provided input. "
+            "Extract any recurring class/lecture schedule items AND any exam/event/assignment items from the provided input. "
             "Return ONLY a JSON object with exact keys:\n"
             '{"schedule_items": [{"title": "...", "day": "Monday", "start_time": "09:00", "end_time": "10:00"}], '
-            '"exams": [{"title": "short 2-5 word title", "subject": "inferred course name", "due_date": "YYYY-MM-DD"}]}.\n'
+            '"exams": [{"title": "short 2-5 word title", "subject": "inferred course name", "due_date": "YYYY-MM-DD", '
+            '"item_type": "event or task", "start_time": "HH:MM or null", "end_time": "HH:MM or null", "has_explicit_time": false}]}.\n'
+            'Set item_type="event" for tests, class tests, exams, quizzes, mid-sems, end-sems, vivas, presentations, practicals, seminars, workshops, or club meetings; '
+            'set item_type="task" for assignments, submissions, journals, homework, forms, or uploads. '
+            "Only set start_time/end_time (24h HH:MM) and has_explicit_time=true if the message explicitly mentions a time; otherwise null and false. "
             "Use empty arrays [] for any category with no matches. Resolve relative dates using today's IST date."
         )
         if combined_text:
@@ -1336,21 +1437,42 @@ def telegram_webhook(
 
             subj_clean = "" if e_subj.lower() in {"general", "telegram"} else e_subj
             resolved_subj = _resolve_subject_id(conn, subj_clean)
+            item_type = _classify_item_type(e_title, ex.get("item_type"))
+            raw_start = ex.get("start_time")
+            raw_end = ex.get("end_time")
+            start_time = str(raw_start).strip() if isinstance(raw_start, str) and re.fullmatch(r"\d{2}:\d{2}", raw_start.strip()) else None
+            end_time = str(raw_end).strip() if isinstance(raw_end, str) and re.fullmatch(r"\d{2}:\d{2}", raw_end.strip()) else None
+            has_explicit_time = bool(ex.get("has_explicit_time") and start_time)
+            if not has_explicit_time:
+                start_time = None
+                end_time = None
+                time_label = "During College" if item_type == "event" else "11:59 PM"
+            else:
+                time_label = f"{start_time}–{end_time}" if end_time else start_time
+
+            type_label = "Exam" if item_type == "event" else "Task"
             conn.execute(
                 """
-                INSERT INTO study_deadlines (id, title, subject_id, due_date, time_label, type, weight, completed, link_code)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO study_deadlines (
+                    id, title, subject_id, due_date, time_label, type, weight, completed, link_code,
+                    item_type, start_time, end_time, has_explicit_time
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     f"dl_tg_{uuid4().hex[:8]}",
                     e_title,
                     resolved_subj,
                     e_date,
-                    "11:59 PM",
-                    "Telegram",
+                    time_label,
+                    type_label,
                     subj_clean or "Telegram",
                     False,
                     user_link_code,
+                    item_type,
+                    start_time,
+                    end_time,
+                    has_explicit_time,
                 ),
             )
             saved_exams.append((e_title, subj_clean or "General", e_date))
@@ -1386,9 +1508,9 @@ async def parse_timetable(
     today_ist = datetime.now(IST).date()
     prompt = (
         f"Today: {today_ist.isoformat()} ({today_ist.strftime('%A')}). "
-        "Extract classes and exams concisely. "
+        "Extract classes and exams/tasks concisely in JSON. "
         'JSON format: {"schedule_items": [{"title": "short course name", "day": "Monday", "start_time": "09:00", "end_time": "10:00"}], '
-        '"exams": [{"title": "short title", "subject": "course", "due_date": "YYYY-MM-DD"}]}. '
+        '"exams": [{"title": "short title", "subject": "course", "due_date": "YYYY-MM-DD", "item_type": "event or task", "start_time": null, "end_time": null, "has_explicit_time": false}]}. '
         "Use [] if empty."
     )
 
@@ -1496,16 +1618,32 @@ async def parse_timetable(
         ex_due = _normalize_due_date(str(ex.get("due_date") or ""), today_ist)
         if not ex_title:
             continue
+        ex_item_type = _classify_item_type(ex_title, ex.get("item_type"))
+        raw_s = ex.get("start_time")
+        raw_e = ex.get("end_time")
+        ex_start = str(raw_s).strip() if isinstance(raw_s, str) and re.fullmatch(r"\d{2}:\d{2}", raw_s.strip()) else None
+        ex_end = str(raw_e).strip() if isinstance(raw_e, str) and re.fullmatch(r"\d{2}:\d{2}", raw_e.strip()) else None
+        ex_has_time = bool(ex.get("has_explicit_time") and ex_start)
+        if not ex_has_time:
+            ex_start = None
+            ex_end = None
+            ex_time_label = "During College" if ex_item_type == "event" else "11:59 PM"
+        else:
+            ex_time_label = f"{ex_start}–{ex_end}" if ex_end else ex_start
         imported_exams.append(
             {
                 "id": f"dl_ai_{uuid4().hex[:8]}",
                 "title": ex_title[:120],
                 "subject_id": None,
                 "due_date": str(ex_due),
-                "time_label": "09:30 AM",
-                "type": "Exam",
+                "time_label": ex_time_label,
+                "type": "Exam" if ex_item_type == "event" else "Task",
                 "weight": ex_subj or "Timetable Import",
                 "completed": False,
+                "item_type": ex_item_type,
+                "start_time": ex_start,
+                "end_time": ex_end,
+                "has_explicit_time": ex_has_time,
             }
         )
 

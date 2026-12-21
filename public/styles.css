@@ -145,26 +145,24 @@ body {
    ========================================================================== */
 
 .sticky-nav {
-  position: fixed;
-  top: 12px;
-  left: 50%;
-  transform: translate(-50%, -14px);
+  position: sticky;
+  top: 10px;
+  margin: 10px auto 16px;
   width: min(1280px, calc(100% - 24px));
   z-index: 1000;
-  background: rgba(9, 9, 11, 0.86);
+  background: rgba(9, 9, 11, 0.92);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--border-hairline);
   border-radius: 18px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 220ms ease, transform 220ms ease;
+  transition: opacity 220ms ease;
 }
 
 .sticky-nav.visible {
   opacity: 1;
   pointer-events: auto;
-  transform: translate(-50%, 0);
 }
 
 .nav-inner {
@@ -388,18 +386,12 @@ body {
    ========================================================================== */
 
 #app-main {
-  padding-top: 96px;
-}
-
-@media (max-width: 1120px) {
-  #app-main {
-    padding-top: 116px;
-  }
+  padding-top: 8px;
 }
 
 .command-section {
-  padding: 104px 0;
-  scroll-margin-top: 112px;
+  padding: 88px 0;
+  scroll-margin-top: 96px;
   border-bottom: 1px solid var(--border-hairline);
 }
 
@@ -3045,4 +3037,153 @@ body {
 .tt-paste-actions {
   display: flex;
   justify-content: flex-end;
+}
+
+/* ==========================================================================
+   Event vs Task Cards, Hover Quick-Add, Holiday, Conflict, Now Line & Drag/Drop
+   ========================================================================== */
+
+.day-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.day-add-btn,
+.day-holiday-btn {
+  opacity: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-body);
+  font-size: 0.78rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity var(--transition), border-color var(--transition), color var(--transition), background-color var(--transition);
+}
+
+.day-column:hover .day-add-btn,
+.day-column:hover .day-holiday-btn,
+.day-column.is-holiday .day-holiday-btn {
+  opacity: 1;
+}
+
+.day-add-btn:hover {
+  border-color: rgba(56, 189, 248, 0.5);
+  color: var(--accent);
+}
+
+.day-holiday-btn:hover,
+.day-column.is-holiday .day-holiday-btn {
+  border-color: rgba(251, 191, 36, 0.45);
+  color: var(--dot-amber);
+  background: rgba(251, 191, 36, 0.1);
+}
+
+.day-column.is-holiday .schedule-card.is-college-container {
+  opacity: 0.35;
+  text-decoration: line-through;
+}
+
+.holiday-pill {
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  color: var(--dot-amber);
+  background: rgba(251, 191, 36, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.25);
+  border-radius: var(--radius-pill);
+  padding: 1px 6px;
+}
+
+.day-items-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.schedule-card.sched-event-card {
+  border-left: 2px solid var(--accent);
+  background: rgba(56, 189, 248, 0.04);
+}
+
+.schedule-card.sched-college-sub {
+  margin-left: 8px;
+  border-left: 2px solid var(--dot-amber);
+  background: rgba(251, 191, 36, 0.04);
+}
+
+.conflict-pill {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 600;
+  color: var(--dot-amber);
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  border-radius: var(--radius-pill);
+  padding: 1px 5px;
+}
+
+.attendance-chip {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  color: var(--dot-green);
+  background: rgba(52, 211, 153, 0.08);
+  border: 1px solid rgba(52, 211, 153, 0.25);
+  border-radius: var(--radius-pill);
+  padding: 1px 5px;
+}
+
+.attendance-chip.is-low {
+  color: var(--dot-red);
+  background: rgba(248, 113, 113, 0.08);
+  border-color: rgba(248, 113, 113, 0.25);
+}
+
+.ist-now-line {
+  position: relative;
+  height: 2px;
+  background: linear-gradient(90deg, var(--accent), rgba(255, 255, 255, 0.45));
+  margin: 2px 0;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.ist-now-label {
+  position: absolute;
+  right: 0;
+  top: -8px;
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  color: var(--accent);
+  background: var(--bg-canvas);
+  padding: 0 4px;
+}
+
+.schedule-card.is-dragging {
+  opacity: 0.4;
+}
+
+.day-column.drag-over {
+  background: rgba(56, 189, 248, 0.05);
+  outline: 1px dashed rgba(56, 189, 248, 0.4);
+  outline-offset: -2px;
+}
+
+.attendance-toggle-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.checkbox-inline-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--text-body);
+  cursor: pointer;
 }

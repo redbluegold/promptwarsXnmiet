@@ -137,6 +137,9 @@
               <button type="button" id="export-backup-btn" class="planner-btn planner-btn-primary">
                 Export Backup (.json)
               </button>
+              <button type="button" id="export-ics-btn" class="planner-btn">
+                Export .ics
+              </button>
               <button type="button" id="import-backup-btn" class="planner-btn">
                 Import Backup
               </button>
@@ -284,6 +287,9 @@
             </button>
             <button type="button" id="import-timetable-btn" class="planner-btn">
               Import Timetable (PDF/Image)
+            </button>
+            <button type="button" id="planner-export-ics-btn" class="planner-btn">
+              Export .ics
             </button>
             <input
               type="file"
@@ -580,9 +586,34 @@
           </div>
         </div>
 
-        <div class="form-field">
-          <label for="add-dl-date" class="form-label">Due Date</label>
-          <input type="date" id="add-dl-date" class="frost-input" required />
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="add-dl-item-type" class="form-label">Kind</label>
+            <select id="add-dl-item-type" class="frost-select">
+              <option value="event">Event (Test / Exam / Viva / Club)</option>
+              <option value="task">Task (Assignment / Submission)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="add-dl-date" class="form-label">Date</label>
+            <input type="date" id="add-dl-date" class="frost-input" required />
+          </div>
+        </div>
+
+        <label class="checkbox-inline-row">
+          <input type="checkbox" id="add-dl-during-college" checked />
+          <span>During college hours (no fixed slot)</span>
+        </label>
+
+        <div id="add-dl-time-row" class="form-row-2 hidden">
+          <div class="form-field">
+            <label for="add-dl-start" class="form-label">Start Time</label>
+            <input type="time" id="add-dl-start" class="frost-input" value="09:00" />
+          </div>
+          <div class="form-field">
+            <label for="add-dl-end" class="form-label">End Time</label>
+            <input type="time" id="add-dl-end" class="frost-input" value="10:00" />
+          </div>
         </div>
 
         <div class="modal-footer">
@@ -779,26 +810,91 @@
 
       <div id="block-modal-error" class="modal-error hidden" role="alert"></div>
 
-      <!-- Mode 1: Edit Block -->
+      <!-- Mode 1: Edit Block / Event / Task -->
       <form id="form-edit-block" class="modal-form" data-block-panel="edit" novalidate>
         <div class="form-field">
-          <label for="edit-block-title" class="form-label">Block Title</label>
+          <label for="edit-block-title" class="form-label">Title</label>
           <input type="text" id="edit-block-title" class="frost-input" maxlength="80" required />
         </div>
 
         <div class="form-row-2">
           <div class="form-field">
+            <label for="edit-block-category" class="form-label">Category</label>
+            <select id="edit-block-category" class="frost-select">
+              <option value="CLASS">CLASS</option>
+              <option value="EXAM">EXAM</option>
+              <option value="EVENT">EVENT</option>
+              <option value="STUDY">STUDY</option>
+              <option value="DUE">DUE</option>
+              <option value="CLUB">CLUB</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="edit-block-date" class="form-label">Date</label>
+            <input type="date" id="edit-block-date" class="frost-input" />
+          </div>
+        </div>
+
+        <div id="edit-block-item-type-wrap" class="form-field hidden">
+          <label for="edit-block-item-type" class="form-label">Entry Mode (Event ↔ Task)</label>
+          <select id="edit-block-item-type" class="frost-select">
+            <option value="event">Event (No checkbox, college hours default)</option>
+            <option value="task">Task (With checkbox, due deadline)</option>
+          </select>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
             <label for="edit-block-start" class="form-label">Start Time</label>
-            <input type="time" id="edit-block-start" class="frost-input" required />
+            <input type="time" id="edit-block-start" class="frost-input" />
           </div>
           <div class="form-field">
             <label for="edit-block-end" class="form-label">End Time</label>
-            <input type="time" id="edit-block-end" class="frost-input" required />
+            <input type="time" id="edit-block-end" class="frost-input" />
+          </div>
+        </div>
+
+        <div id="edit-attendance-wrap" class="form-field hidden">
+          <span class="form-label">Lecture Attendance (This Date)</span>
+          <div class="focus-mode-grid attendance-toggle-grid">
+            <label class="focus-option">
+              <input type="radio" name="edit-attendance" value="present" />
+              <span>Present</span>
+            </label>
+            <label class="focus-option">
+              <input type="radio" name="edit-attendance" value="absent" />
+              <span>Absent</span>
+            </label>
+            <label class="focus-option">
+              <input type="radio" name="edit-attendance" value="cancelled" />
+              <span>Cancelled</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="duplicate-block-day" class="form-label">Duplicate to Day</label>
+            <select id="duplicate-block-day" class="frost-select">
+              <option value="mon">Monday</option>
+              <option value="tue">Tuesday</option>
+              <option value="wed">Wednesday</option>
+              <option value="thu">Thursday</option>
+              <option value="fri">Friday</option>
+              <option value="sat">Saturday</option>
+              <option value="sun">Sunday</option>
+            </select>
+          </div>
+          <div class="form-field" style="justify-content: flex-end;">
+            <button type="button" id="duplicate-block-btn" class="ghost-btn">Duplicate to Day</button>
           </div>
         </div>
 
         <div class="modal-footer block-modal-footer">
-          <button type="button" id="delete-block-btn" class="ghost-btn danger-ghost-btn">Delete Block</button>
+          <div class="onb-footer-right">
+            <button type="button" id="delete-block-btn" class="ghost-btn danger-ghost-btn">Delete (This Day)</button>
+            <button type="button" id="delete-block-all-btn" class="ghost-btn danger-ghost-btn hidden">Delete All Weeks</button>
+          </div>
           <div class="onb-footer-right">
             <button type="button" id="edit-block-cancel" class="ghost-btn">Cancel</button>
             <button type="submit" class="planner-btn planner-btn-primary">Save Changes</button>

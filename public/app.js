@@ -96,7 +96,10 @@
         compareLeft: "",
         compareRight: "",
         autoPlannedBlocks: [],
-        cramMode: false
+        cramMode: false,
+        holidayDates: [],
+        attendance: {},
+        collegeHours: { start: "09:00", end: "16:00" }
       }
     };
   }
@@ -222,16 +225,54 @@
     };
   }
 
+  function inferItemTypeFromTitle(title, typeHint) {
+    const text = String(title || "");
+    if (
+      /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|presentation|practical|seminar|workshop|club|meeting)\b/i.test(
+        text
+      )
+    ) {
+      return "event";
+    }
+    if (
+      /\b(assignment|submission|submit|journal|homework|hw|form|upload|record)\b/i.test(text)
+    ) {
+      return "task";
+    }
+    if (typeHint && String(typeHint).toLowerCase() === "exam") return "event";
+    return "task";
+  }
+
   function normalizeDeadline(d) {
+    const rawStart = d.start_time || d.startTime || null;
+    const rawEnd = d.end_time || d.endTime || null;
+    const hasExplicitTime = Boolean(
+      (d.has_explicit_time ?? d.hasExplicitTime) && rawStart
+    );
+    let itemType = d.item_type || d.itemType || inferItemTypeFromTitle(d.title, d.type);
+    // Retroactively classify existing untimed test/exam/viva/presentation/practical items as events
+    if (
+      !hasExplicitTime &&
+      /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|presentation|practical)\b/i.test(
+        String(d.title || "")
+      )
+    ) {
+      itemType = "event";
+    }
     return {
       id: d.id,
       title: d.title,
       subjectId: d.subject_id ?? d.subjectId ?? null,
       dueDate: d.due_date || d.dueDate,
-      time: d.time_label || d.time || "11:59 PM",
-      type: d.type || "Assignment",
+      time: d.time_label || d.time || (itemType === "event" ? "During College" : "11:59 PM"),
+      type: d.type || (itemType === "event" ? "Exam" : "Task"),
       weight: d.weight || d.type || "",
-      completed: Boolean(d.completed)
+      completed: Boolean(d.completed),
+      itemType,
+      startTime: hasExplicitTime ? rawStart : null,
+      endTime: hasExplicitTime ? rawEnd : null,
+      hasExplicitTime,
+      badgeLabel: d.badge_label || d.badgeLabel || null
     };
   }
 
@@ -311,7 +352,8 @@
         time: item.time_label || item.time,
         title: item.title,
         subjectId: item.subject_id ?? item.subjectId ?? null,
-        meta: item.meta || ""
+        meta: item.meta || "",
+        badgeLabel: item.badge_label || item.badgeLabel || null
       };
     });
 
@@ -918,9 +960,70 @@
     );
   }
 
+  function parseTimeRangeToMins(rangeStr) {
+    const clean = String(rangeStr || "").replace(/\s+/g, "");
+    const parts = clean.split(/[–-]/);
+    const toM = (s) => {
+      const m = /^(\d{1,2}):(\d{2})$/.exec(s || "");
+      return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+    };
+    const startMins = toM(parts[0]);
+    const endMins = toM(parts[1]);
+    return {
+      startMins,
+      endMins: endMins !== null ? endMins : startMins !== null ? startMins + 60 : null
+    };
+  }
+
+  function getIstNowInfo() {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).formatToParts(new Date());
+    const map = {};
+    parts.forEach((p) => {
+      map[p.type] = p.value;
+    });
+    const hh = Number(map.hour || 0) % 24;
+    const mm = Number(map.minute || 0);
+    return {
+      isoDate: `${map.year}-${map.month}-${map.day}`,
+      mins: hh * 60 + mm,
+      label: `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`
+    };
+  }
+
+  function getSubjectAttendanceStats(title) {
+    const att = (currentUserData.preferences && currentUserData.preferences.attendance) || {};
+    const keyPrefix = `${String(title || "").trim().toLowerCase()}::`;
+    let present = 0;
+    let total = 0;
+    Object.entries(att).forEach(([k, val]) => {
+      if (!k.startsWith(keyPrefix)) return;
+      if (val === "present") {
+        present += 1;
+        total += 1;
+      } else if (val === "absent") {
+        total += 1;
+      }
+    });
+    if (total === 0) return null;
+    return { present, total, pct: Math.round((present / total) * 100) };
+  }
+
   function buildEnrichedWeeklyDays(offsetWeeks = 0) {
     const monday = getMondayOfWeek(TODAY, offsetWeeks);
     const studyBlocks = Array.isArray(autoPlannedBlocks) ? autoPlannedBlocks : [];
+    const defaultCollege = (currentUserData.preferences && currentUserData.preferences.collegeHours) || {
+      start: "09:00",
+      end: "16:00"
+    };
+    const holidays = new Set((currentUserData.preferences && currentUserData.preferences.holidayDates) || []);
 
     return activeWeeklyDays.map((templateDay, idx) => {
       const dateObj = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + idx);
@@ -928,8 +1031,9 @@
       const dateLabel = dateObj.toLocaleDateString("en-US", { month: "short", day: "numeric" });
       const isPast = dateObj.getTime() < TODAY.getTime();
       const isToday = dateObj.getTime() === TODAY.getTime();
+      const isHoliday = holidays.has(isoDate);
 
-      const items = templateDay.items
+      const rawSchedItems = templateDay.items
         .filter((item) => {
           if (item.dateIso) return item.dateIso === isoDate;
           if (Array.isArray(item.excludedDates) && item.excludedDates.includes(isoDate)) return false;
@@ -937,25 +1041,90 @@
         })
         .map((item) => ({ ...item }));
 
-      // Add auto-planned study blocks mapped to this day of week
+      const collegeBlock = rawSchedItems.find(
+        (it) => String(it.title || "").trim().toLowerCase() === "college time"
+      );
+      const collegeWindowStr = collegeBlock ? collegeBlock.time : `${defaultCollege.start}–${defaultCollege.end}`;
+      const collegeRange = parseTimeRangeToMins(collegeWindowStr);
+      const collegeStartMins = collegeRange.startMins ?? 9 * 60;
+
+      const items = rawSchedItems.map((item) => {
+        const isCollegeContainer = String(item.title || "").trim().toLowerCase() === "college time";
+        const { startMins, endMins } = parseTimeRangeToMins(item.time);
+        return {
+          ...item,
+          isCollegeContainer,
+          effectiveStartMins: startMins ?? 9 * 60,
+          effectiveEndMins: endMins ?? (startMins !== null ? startMins + 60 : 10 * 60),
+          isTimedSlot: !isCollegeContainer && startMins !== null
+        };
+      });
+
       for (const block of studyBlocks) {
         if (block.dayKey === templateDay.key) {
-          items.push({ ...block });
+          const { startMins, endMins } = parseTimeRangeToMins(block.time);
+          items.push({
+            ...block,
+            effectiveStartMins: startMins ?? 18 * 60,
+            effectiveEndMins: endMins ?? 19 * 60,
+            isTimedSlot: startMins !== null
+          });
         }
       }
 
-      // Inject deadlines whose dueDate matches this exact calendar day
       for (const dl of activeDeadlines) {
-        if (dl.dueDate === isoDate) {
-          items.push({
-            id: dl.id,
-            category: "deadline",
-            time: dl.time || "11:59 PM",
-            title: dl.title,
-            subjectId: dl.subjectId,
-            daysLeft: daysBetweenToday(dl.dueDate),
-            isDeadline: true
-          });
+        if (dl.dueDate !== isoDate) continue;
+        const isEvent = dl.itemType === "event";
+        const hasTime = Boolean(dl.hasExplicitTime && dl.startTime);
+        let displayTime = dl.time || (isEvent ? "During College" : "11:59 PM");
+        let effStart = 23 * 60 + 59;
+        let effEnd = 23 * 60 + 59;
+        let isUntimedCollegeEvent = false;
+
+        if (hasTime) {
+          displayTime = dl.endTime ? `${dl.startTime}–${dl.endTime}` : dl.startTime;
+          const r = parseTimeRangeToMins(displayTime);
+          effStart = r.startMins ?? 9 * 60;
+          effEnd = r.endMins ?? effStart + 60;
+        } else if (isEvent) {
+          displayTime = `During College (${collegeWindowStr})`;
+          effStart = collegeStartMins + 1;
+          effEnd = collegeRange.endMins ?? 16 * 60;
+          isUntimedCollegeEvent = true;
+        }
+
+        items.push({
+          id: dl.id,
+          category: isEvent ? (dl.type === "Club" ? "extracurricular" : "deadline") : "deadline",
+          time: displayTime,
+          title: dl.title,
+          subjectId: dl.subjectId,
+          daysLeft: daysBetweenToday(dl.dueDate),
+          isDeadline: !isEvent,
+          isEvent,
+          itemType: dl.itemType,
+          type: dl.type,
+          badgeLabel: dl.badgeLabel,
+          isUntimedCollegeEvent,
+          effectiveStartMins: effStart,
+          effectiveEndMins: effEnd,
+          isTimedSlot: hasTime
+        });
+      }
+
+      items.sort((a, b) => a.effectiveStartMins - b.effectiveStartMins);
+
+      for (let i = 0; i < items.length; i++) {
+        if (!items[i].isTimedSlot) continue;
+        for (let j = i + 1; j < items.length; j++) {
+          if (!items[j].isTimedSlot) continue;
+          if (
+            items[i].effectiveStartMins < items[j].effectiveEndMins &&
+            items[j].effectiveStartMins < items[i].effectiveEndMins
+          ) {
+            items[i].hasConflict = true;
+            items[j].hasConflict = true;
+          }
         }
       }
 
@@ -967,6 +1136,7 @@
         dateLabel,
         isPast,
         isToday,
+        isHoliday,
         items
       };
     });
@@ -1005,11 +1175,12 @@
       ? getCramTriageContext()
       : { cramTopicIds: new Set(), urgentSubjectIds: new Set() };
 
+    const istNow = getIstNowInfo();
+
     grid.innerHTML = days
       .map((day) => {
         let visibleItems = day.items.filter((item) => activeCategories.has(item.category));
 
-        // In Cram Mode, hide low-priority study blocks & emphasize 72h triage items
         if (cramModeEnabled) {
           visibleItems = visibleItems.filter((item) => {
             if (item.category === "study") {
@@ -1019,104 +1190,205 @@
           });
         }
 
-        const cardsHtml = visibleItems.length
-          ? visibleItems
-              .map((item) => {
-                const subj = item.subjectId ? subjectById.get(item.subjectId) : null;
-                const isDeadline = Boolean(item.isDeadline && item.id);
-                let codeText = "TASK";
-                if (item.autoPlanned) {
-                  codeText = "PRIO";
-                } else if (subj) {
-                  codeText = subj.code;
-                } else if (isDeadline) {
-                  codeText = item.type && item.type.toLowerCase().includes("exam") ? "EXAM" : "DUE";
-                } else if (item.category === "lecture") {
-                  codeText = "CLASS";
-                } else if (item.category === "study") {
-                  codeText = "STUDY";
-                } else if (item.category === "extracurricular") {
-                  codeText = "CLUB";
-                }
-                const dotClass = getCategoryDotClass(item.category);
-                const isDone = isDeadline && completedDeadlineIds.has(item.id);
+        let nowLineInserted = false;
+        const cardChunks = [];
 
-                let cramClass = "";
-                if (cramModeEnabled) {
-                  const isCramStudy = item.category === "study" && cramTopicIds.has(item.topicId);
-                  const isCramDeadline =
-                    isDeadline && item.daysLeft >= 0 && item.daysLeft <= 3;
-                  const isCramLecture =
-                    item.category === "lecture" && urgentSubjectIds.has(item.subjectId);
+        visibleItems.forEach((item) => {
+          if (day.isToday && !nowLineInserted && item.effectiveStartMins > istNow.mins) {
+            cardChunks.push(
+              `<div class="ist-now-line" aria-hidden="true"><span class="ist-now-label">NOW ${escapeHtml(istNow.label)}</span></div>`
+            );
+            nowLineInserted = true;
+          }
 
-                  if (isCramStudy || isCramDeadline) {
-                    cramClass = "cram-highlight";
-                  } else if (!isCramLecture) {
-                    cramClass = "cram-dimmed";
-                  }
-                }
+          const subj = item.subjectId ? subjectById.get(item.subjectId) : null;
+          const isTask = Boolean(item.isDeadline && item.id);
+          const isEvent = Boolean(item.isEvent && item.id);
+          let codeText = "TASK";
+          if (item.badgeLabel) {
+            codeText = item.badgeLabel;
+          } else if (item.autoPlanned) {
+            codeText = "PRIO";
+          } else if (subj) {
+            codeText = subj.code;
+          } else if (isEvent) {
+            codeText =
+              /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical)\b/i.test(
+                String(item.title || "")
+              )
+                ? "EXAM"
+                : "EVENT";
+          } else if (isTask) {
+            codeText = "DUE";
+          } else if (item.category === "lecture") {
+            codeText = "CLASS";
+          } else if (item.category === "study") {
+            codeText = "STUDY";
+          } else if (item.category === "extracurricular") {
+            codeText = "CLUB";
+          }
 
-                if (isDeadline) {
-                  return `
-                    <div class="schedule-card ${isDone ? "deadline-done" : ""} ${cramClass}">
-                      <div class="sched-top-row">
-                        <span class="sched-time-group">
-                          <span class="status-dot ${dotClass}" aria-hidden="true"></span>
-                          <span class="sched-time">${escapeHtml(item.time)}</span>
-                        </span>
-                        <span class="sched-code-group">
-                          <span class="sched-code">${escapeHtml(codeText)}</span>
-                          <button
-                            type="button"
-                            class="deadline-delete-btn"
-                            data-deadline-id="${escapeHtml(item.id)}"
-                            aria-label="Delete ${escapeHtml(item.title)}"
-                            title="Delete deadline"
-                          >×</button>
-                        </span>
-                      </div>
-                      <label class="sched-title-row">
-                        <input
-                          type="checkbox"
-                          class="deadline-check"
-                          data-deadline-id="${escapeHtml(item.id)}"
-                          ${isDone ? "checked" : ""}
-                          aria-label="Mark ${escapeHtml(item.title)} as done"
-                        />
-                        <span class="sched-title deadline-strike">${escapeHtml(item.title)}</span>
-                      </label>
-                    </div>
-                  `;
-                }
+          const dotClass = isEvent ? "dot-amber" : getCategoryDotClass(item.category);
+          const isDone = isTask && completedDeadlineIds.has(item.id);
+          const conflictHtml = item.hasConflict ? `<span class="conflict-pill">Conflict</span>` : "";
 
-                return `
-                  <div
-                    class="schedule-card ${item.id ? "is-clickable" : ""} ${cramClass}"
-                    ${item.id ? `data-sched-id="${escapeHtml(item.id)}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}"` : ""}
-                    ${item.id ? 'role="button" tabindex="0"' : ""}
-                  >
-                    <div class="sched-top-row">
-                      <span class="sched-time-group">
-                        <span class="status-dot ${dotClass}" aria-hidden="true"></span>
-                        <span class="sched-time">${escapeHtml(item.time)}</span>
-                      </span>
-                      <span class="sched-code">${escapeHtml(codeText)}</span>
-                    </div>
-                    <div class="sched-title">${escapeHtml(item.title)}</div>
-                  </div>
-                `;
-              })
-              .join("")
+          let attendanceHtml = "";
+          if (codeText === "CLASS" && !item.isCollegeContainer) {
+            const attStats = getSubjectAttendanceStats(item.title);
+            if (attStats) {
+              attendanceHtml = `<span class="attendance-chip ${attStats.pct < 75 ? "is-low" : ""}">${attStats.pct}%</span>`;
+            }
+          }
+
+          let cramClass = "";
+          if (cramModeEnabled) {
+            const isCramStudy = item.category === "study" && cramTopicIds.has(item.topicId);
+            const isCramDeadline = (isTask || isEvent) && item.daysLeft >= 0 && item.daysLeft <= 3;
+            const isCramLecture = item.category === "lecture" && urgentSubjectIds.has(item.subjectId);
+
+            if (isCramStudy || isCramDeadline) {
+              cramClass = "cram-highlight";
+            } else if (!isCramLecture) {
+              cramClass = "cram-dimmed";
+            }
+          }
+
+          if (isTask) {
+            cardChunks.push(`
+              <div
+                class="schedule-card is-clickable ${isDone ? "deadline-done" : ""} ${cramClass}"
+                draggable="true"
+                data-drag-kind="deadline"
+                data-dl-id="${escapeHtml(item.id)}"
+                data-day-iso="${escapeHtml(day.isoDate)}"
+                data-day-key="${escapeHtml(day.key)}"
+                role="button"
+                tabindex="0"
+              >
+                <div class="sched-top-row">
+                  <span class="sched-time-group">
+                    <span class="status-dot ${dotClass}" aria-hidden="true"></span>
+                    <span class="sched-time">${escapeHtml(item.time)}</span>
+                  </span>
+                  <span class="sched-code-group">
+                    ${conflictHtml}
+                    <span class="sched-code">${escapeHtml(codeText)}</span>
+                    <button
+                      type="button"
+                      class="deadline-delete-btn"
+                      data-deadline-id="${escapeHtml(item.id)}"
+                      aria-label="Delete ${escapeHtml(item.title)}"
+                      title="Delete deadline"
+                    >×</button>
+                  </span>
+                </div>
+                <label class="sched-title-row">
+                  <input
+                    type="checkbox"
+                    class="deadline-check"
+                    data-deadline-id="${escapeHtml(item.id)}"
+                    ${isDone ? "checked" : ""}
+                    aria-label="Mark ${escapeHtml(item.title)} as done"
+                  />
+                  <span class="sched-title deadline-strike">${escapeHtml(item.title)}</span>
+                </label>
+              </div>
+            `);
+            return;
+          }
+
+          if (isEvent) {
+            cardChunks.push(`
+              <div
+                class="schedule-card is-clickable sched-event-card ${item.isUntimedCollegeEvent ? "sched-college-sub" : ""} ${cramClass}"
+                draggable="true"
+                data-drag-kind="deadline"
+                data-dl-id="${escapeHtml(item.id)}"
+                data-day-iso="${escapeHtml(day.isoDate)}"
+                data-day-key="${escapeHtml(day.key)}"
+                role="button"
+                tabindex="0"
+              >
+                <div class="sched-top-row">
+                  <span class="sched-time-group">
+                    <span class="status-dot ${dotClass}" aria-hidden="true"></span>
+                    <span class="sched-time">${escapeHtml(item.time)}</span>
+                  </span>
+                  <span class="sched-code-group">
+                    ${conflictHtml}
+                    <span class="sched-code">${escapeHtml(codeText)}</span>
+                    <button
+                      type="button"
+                      class="deadline-delete-btn"
+                      data-deadline-id="${escapeHtml(item.id)}"
+                      aria-label="Delete ${escapeHtml(item.title)}"
+                      title="Delete event"
+                    >×</button>
+                  </span>
+                </div>
+                <div class="sched-title">${escapeHtml(item.title)}</div>
+              </div>
+            `);
+            return;
+          }
+
+          cardChunks.push(`
+            <div
+              class="schedule-card ${item.id ? "is-clickable" : ""} ${item.isCollegeContainer ? "is-college-container" : ""} ${cramClass}"
+              ${item.id ? `draggable="true" data-drag-kind="schedule" data-sched-id="${escapeHtml(item.id)}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}" role="button" tabindex="0"` : ""}
+            >
+              <div class="sched-top-row">
+                <span class="sched-time-group">
+                  <span class="status-dot ${dotClass}" aria-hidden="true"></span>
+                  <span class="sched-time">${escapeHtml(item.time)}</span>
+                </span>
+                <span class="sched-code-group">
+                  ${conflictHtml}
+                  ${attendanceHtml}
+                  <span class="sched-code">${escapeHtml(codeText)}</span>
+                </span>
+              </div>
+              <div class="sched-title">${escapeHtml(item.title)}</div>
+            </div>
+          `);
+        });
+
+        if (day.isToday && !nowLineInserted && visibleItems.length > 0) {
+          cardChunks.push(
+            `<div class="ist-now-line" aria-hidden="true"><span class="ist-now-label">NOW ${escapeHtml(istNow.label)}</span></div>`
+          );
+        }
+
+        const cardsHtml = cardChunks.length
+          ? `<div class="day-items-wrap">${cardChunks.join("")}</div>`
           : `<div class="day-empty">No items</div>`;
 
         const colClasses = ["day-column"];
         if (day.isPast) colClasses.push("is-past");
         if (day.isToday) colClasses.push("is-today");
+        if (day.isHoliday) colClasses.push("is-holiday");
 
         return `
-          <div class="${colClasses.join(" ")}">
+          <div class="${colClasses.join(" ")}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}">
             <div class="day-header">
               <span class="day-name">${escapeHtml(day.label)}</span>
+              <span class="day-header-actions">
+                ${day.isHoliday ? '<span class="holiday-pill">Holiday</span>' : ""}
+                <button
+                  type="button"
+                  class="day-holiday-btn"
+                  data-holiday-date="${escapeHtml(day.isoDate)}"
+                  title="${day.isHoliday ? "Unmark holiday" : "Mark as Holiday / No College"}"
+                  aria-label="Toggle holiday for ${escapeHtml(day.dateLabel)}"
+                >${day.isHoliday ? "✓" : "○"}</button>
+                <button
+                  type="button"
+                  class="day-add-btn"
+                  data-add-date="${escapeHtml(day.isoDate)}"
+                  title="Quick-add event or task"
+                  aria-label="Add item on ${escapeHtml(day.dateLabel)}"
+                >+</button>
+              </span>
               <span class="day-date">${escapeHtml(day.dateLabel)}</span>
             </div>
             <div class="day-items">${cardsHtml}</div>
@@ -1294,18 +1566,134 @@
     const weeklyGridEl = document.getElementById("weekly-grid");
 
     if (weeklyGridEl) {
+      let draggedPayload = null;
+
       weeklyGridEl.addEventListener("click", (e) => {
         const delBtn = e.target.closest(".deadline-delete-btn");
-        if (!delBtn || !activeUserId) return;
-        e.stopPropagation();
-        const dlId = delBtn.dataset.deadlineId;
-        if (!dlId) return;
-        currentUserData.deadlines = currentUserData.deadlines.filter((d) => d.id !== dlId);
-        completedDeadlineIds.delete(dlId);
-        customEntries.deadlines = currentUserData.deadlines;
-        saveUserData(activeUserId, currentUserData);
-        refreshAllViews();
-        showToast("✓ Deadline removed.");
+        if (delBtn && activeUserId) {
+          e.stopPropagation();
+          const dlId = delBtn.dataset.deadlineId;
+          if (!dlId) return;
+          currentUserData.deadlines = currentUserData.deadlines.filter((d) => d.id !== dlId);
+          completedDeadlineIds.delete(dlId);
+          customEntries.deadlines = currentUserData.deadlines;
+          saveUserData(activeUserId, currentUserData);
+          refreshAllViews();
+          showToast("✓ Item removed.");
+          return;
+        }
+
+        const holidayBtn = e.target.closest(".day-holiday-btn");
+        if (holidayBtn && activeUserId) {
+          e.stopPropagation();
+          const hDate = holidayBtn.dataset.holidayDate;
+          if (!hDate) return;
+          const list = Array.isArray(currentUserData.preferences.holidayDates)
+            ? [...currentUserData.preferences.holidayDates]
+            : [];
+          const idx = list.indexOf(hDate);
+          if (idx >= 0) {
+            list.splice(idx, 1);
+            showToast(`Holiday removed (${hDate}).`);
+          } else {
+            list.push(hDate);
+            showToast(`✓ Marked ${hDate} as Holiday / No College.`);
+          }
+          currentUserData.preferences.holidayDates = list;
+          saveUserData(activeUserId, currentUserData);
+          renderWeeklyGrid();
+          return;
+        }
+
+        const addDayBtn = e.target.closest(".day-add-btn");
+        if (addDayBtn) {
+          e.stopPropagation();
+          const targetDate = addDayBtn.dataset.addDate;
+          const dlDateEl = document.getElementById("add-dl-date");
+          if (dlDateEl && targetDate) dlDateEl.value = targetDate;
+          const navAdd = document.getElementById("nav-add-btn");
+          if (navAdd) navAdd.click();
+          const dlTabBtn = document.querySelector('#add-modal .modal-tab[data-tab="deadline"]');
+          if (dlTabBtn) dlTabBtn.click();
+        }
+      });
+
+      weeklyGridEl.addEventListener("dragstart", (e) => {
+        const card = e.target.closest(".schedule-card[draggable='true']");
+        if (!card) return;
+        draggedPayload = {
+          kind: card.dataset.dragKind,
+          id: card.dataset.dlId || card.dataset.schedId,
+          fromIso: card.dataset.dayIso,
+          fromKey: card.dataset.dayKey
+        };
+        card.classList.add("is-dragging");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", draggedPayload.id || "");
+        }
+      });
+
+      weeklyGridEl.addEventListener("dragend", (e) => {
+        const card = e.target.closest(".schedule-card");
+        if (card) card.classList.remove("is-dragging");
+        weeklyGridEl.querySelectorAll(".day-column.drag-over").forEach((col) => col.classList.remove("drag-over"));
+        draggedPayload = null;
+      });
+
+      weeklyGridEl.addEventListener("dragover", (e) => {
+        const col = e.target.closest(".day-column");
+        if (!col || !draggedPayload) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        col.classList.add("drag-over");
+      });
+
+      weeklyGridEl.addEventListener("dragleave", (e) => {
+        const col = e.target.closest(".day-column");
+        if (col && !col.contains(e.relatedTarget)) {
+          col.classList.remove("drag-over");
+        }
+      });
+
+      weeklyGridEl.addEventListener("drop", (e) => {
+        const col = e.target.closest(".day-column");
+        if (!col || !draggedPayload || !activeUserId) return;
+        e.preventDefault();
+        col.classList.remove("drag-over");
+        const toIso = col.dataset.dayIso;
+        const toKey = col.dataset.dayKey;
+        if (!toIso || !toKey) return;
+
+        if (draggedPayload.kind === "deadline") {
+          const dlIdx = currentUserData.deadlines.findIndex((d) => d.id === draggedPayload.id);
+          if (dlIdx >= 0) {
+            currentUserData.deadlines[dlIdx] = {
+              ...currentUserData.deadlines[dlIdx],
+              dueDate: toIso,
+              due_date: toIso
+            };
+            customEntries.deadlines = currentUserData.deadlines;
+            saveUserData(activeUserId, currentUserData);
+            refreshAllViews();
+            showToast(`✓ Moved to ${toIso}.`);
+          }
+        } else if (draggedPayload.kind === "schedule") {
+          const sIdx = currentUserData.schedule_items.findIndex((s) => s.id === draggedPayload.id);
+          if (sIdx >= 0) {
+            const orig = currentUserData.schedule_items[sIdx];
+            if (orig.dateIso || orig.date_iso) {
+              currentUserData.schedule_items[sIdx] = { ...orig, dayKey: toKey, dateIso: toIso };
+            } else {
+              currentUserData.schedule_items[sIdx] = { ...orig, dayKey: toKey };
+            }
+            customEntries.scheduleItems = currentUserData.schedule_items;
+            saveUserData(activeUserId, currentUserData);
+            refreshAllViews();
+            showToast(`✓ Rescheduled to ${toKey.toUpperCase()}.`);
+          }
+        }
+        draggedPayload = null;
       });
     }
 
@@ -2648,12 +3036,35 @@
     const topicScoreVal = document.getElementById("add-topic-score-val");
     const topicDaysInput = document.getElementById("add-topic-days");
 
-    // Deadline form fields
+    // Deadline / Event form fields
     const dlForm = document.getElementById("form-add-deadline");
     const dlTitleInput = document.getElementById("add-dl-title");
     const dlSubjSelect = document.getElementById("add-dl-subject");
     const dlTypeSelect = document.getElementById("add-dl-type");
+    const dlItemTypeSelect = document.getElementById("add-dl-item-type");
     const dlDateInput = document.getElementById("add-dl-date");
+    const dlDuringCollegeCb = document.getElementById("add-dl-during-college");
+    const dlTimeRow = document.getElementById("add-dl-time-row");
+    const dlStartInput = document.getElementById("add-dl-start");
+    const dlEndInput = document.getElementById("add-dl-end");
+
+    function syncAddDlTimeVisibility() {
+      if (!dlTimeRow || !dlDuringCollegeCb) return;
+      dlTimeRow.classList.toggle("hidden", dlDuringCollegeCb.checked);
+    }
+
+    if (dlDuringCollegeCb) {
+      dlDuringCollegeCb.addEventListener("change", syncAddDlTimeVisibility);
+    }
+    if (dlItemTypeSelect && dlDuringCollegeCb) {
+      dlItemTypeSelect.addEventListener("change", () => {
+        if (dlItemTypeSelect.value === "event") {
+          dlDuringCollegeCb.checked = true;
+        }
+        syncAddDlTimeVisibility();
+      });
+    }
+    syncAddDlTimeVisibility();
 
     // Schedule form fields
     const schedForm = document.getElementById("form-add-schedule");
@@ -2834,7 +3245,7 @@
       });
     }
 
-    // Save Tab 2: Deadline / Exam
+    // Save Tab 2: Event / Task Deadline
     if (dlForm) {
       dlForm.addEventListener("submit", (e) => {
         e.preventDefault();
@@ -2844,24 +3255,41 @@
         const dueDate = dlDateInput.value;
         const subjectId = dlSubjSelect.value || null;
         const type = dlTypeSelect.value;
+        const itemType = dlItemTypeSelect ? dlItemTypeSelect.value : inferItemTypeFromTitle(title, type);
+        const duringCollege = dlDuringCollegeCb ? dlDuringCollegeCb.checked : false;
+        const startT = !duringCollege && dlStartInput ? dlStartInput.value : null;
+        const endT = !duringCollege && dlEndInput ? dlEndInput.value : null;
+        const hasExplicitTime = Boolean(!duringCollege && startT);
 
         if (!title) {
-          showError("Please enter a deadline or exam title.");
+          showError("Please enter a title.");
           return;
         }
         if (!dueDate) {
-          showError("Please choose a due date.");
+          showError("Please choose a date.");
           return;
         }
+
+        const timeLabel = hasExplicitTime
+          ? endT
+            ? `${startT}–${endT}`
+            : startT
+          : itemType === "event"
+            ? "During College"
+            : "11:59 PM";
 
         customEntries.deadlines.push({
           id: slugifyId("dl", title),
           title,
           subjectId,
           dueDate,
-          time: type === "Exam" ? "09:30 AM" : "11:59 PM",
+          time: timeLabel,
           type,
-          weight: type
+          weight: type,
+          itemType,
+          startTime: startT,
+          endTime: endT,
+          hasExplicitTime
         });
 
         writeStorage(STORAGE_KEYS.customEntries, JSON.stringify(customEntries));
@@ -3287,6 +3715,7 @@
         currentUserData.schedule_items = newSchedule;
         currentUserData.deadlines = newDeadlines;
         currentUserData.preferences.program = `${branch} • ${semester}`;
+        currentUserData.preferences.collegeHours = { start: startStr, end: endStr };
         currentUserData.preferences.graphFilters = [];
         currentUserData.preferences.autoPlannedBlocks = [];
 
@@ -3467,10 +3896,107 @@
         showLoginScreen();
       });
     }
+
+    function exportTimetableToIcs() {
+      if (!activeUser) return;
+      const dayOffsetMap = { mon: 0, tue: 1, wed: 2, thu: 3, fri: 4, sat: 5, sun: 6 };
+      const byDayMap = { mon: "MO", tue: "TU", wed: "WE", thu: "TH", fri: "FR", sat: "SA", sun: "SU" };
+      const monday = getMondayOfWeek(TODAY, 0);
+
+      const fmtIcsDt = (iso, hhmm) => {
+        const cleanDate = iso.replace(/-/g, "");
+        const [hh, mm] = (hhmm || "09:00").split(":");
+        return `${cleanDate}T${String(hh).padStart(2, "0")}${String(mm).padStart(2, "0")}00`;
+      };
+      const escIcs = (s) =>
+        String(s || "")
+          .replace(/\\/g, "\\\\")
+          .replace(/;/g, "\\;")
+          .replace(/,/g, "\\,")
+          .replace(/\n/g, "\\n");
+
+      const lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//StudyOS//Timetable//EN",
+        "CALSCALE:GREGORIAN",
+        "X-WR-TIMEZONE:Asia/Kolkata"
+      ];
+
+      const defaultCollege = (currentUserData.preferences && currentUserData.preferences.collegeHours) || {
+        start: "09:00",
+        end: "16:00"
+      };
+
+      (currentUserData.schedule_items || []).forEach((item, idx) => {
+        const dKey = (item.dayKey || item.day_key || "mon").toLowerCase();
+        const offset = dayOffsetMap[dKey] ?? 0;
+        const baseDate = item.dateIso || item.date_iso || formatIsoDate(
+          new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + offset)
+        );
+        const r = parseTimeRangeToMins(item.time || item.time_label);
+        const startStr = r.startMins !== null ? formatMinutes24(r.startMins) : defaultCollege.start;
+        const endStr = r.endMins !== null ? formatMinutes24(r.endMins) : defaultCollege.end;
+
+        lines.push("BEGIN:VEVENT");
+        lines.push(`UID:${item.id || `sched_${idx}`}@studyos.local`);
+        lines.push(`DTSTART;TZID=Asia/Kolkata:${fmtIcsDt(baseDate, startStr)}`);
+        lines.push(`DTEND;TZID=Asia/Kolkata:${fmtIcsDt(baseDate, endStr)}`);
+        if (!item.dateIso && !item.date_iso && byDayMap[dKey]) {
+          lines.push(`RRULE:FREQ=WEEKLY;BYDAY=${byDayMap[dKey]}`);
+        }
+        lines.push(`SUMMARY:${escIcs(item.title || "Class")}`);
+        if (item.meta) lines.push(`DESCRIPTION:${escIcs(item.meta)}`);
+        lines.push("END:VEVENT");
+      });
+
+      (currentUserData.deadlines || []).forEach((dl, idx) => {
+        const norm = normalizeDeadline(dl);
+        if (!norm.dueDate) return;
+        const startStr =
+          norm.hasExplicitTime && norm.startTime
+            ? norm.startTime
+            : norm.itemType === "event"
+              ? defaultCollege.start
+              : "23:00";
+        const endStr =
+          norm.hasExplicitTime && norm.endTime
+            ? norm.endTime
+            : norm.itemType === "event"
+              ? defaultCollege.end
+              : "23:59";
+
+        lines.push("BEGIN:VEVENT");
+        lines.push(`UID:${norm.id || `dl_${idx}`}@studyos.local`);
+        lines.push(`DTSTART;TZID=Asia/Kolkata:${fmtIcsDt(norm.dueDate, startStr)}`);
+        lines.push(`DTEND;TZID=Asia/Kolkata:${fmtIcsDt(norm.dueDate, endStr)}`);
+        lines.push(`SUMMARY:${escIcs(norm.title || "Deadline")}`);
+        lines.push(`DESCRIPTION:${escIcs(`${norm.itemType === "event" ? "Event" : "Task"} • ${norm.weight || ""}`)}`);
+        lines.push("END:VEVENT");
+      });
+
+      lines.push("END:VCALENDAR");
+      const icsBlob = new Blob([lines.join("\r\n") + "\r\n"], { type: "text/calendar;charset=utf-8" });
+      const url = URL.createObjectURL(icsBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `studyos-timetable-${activeUser.id}.ics`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      if (popover) popover.classList.add("hidden");
+      showToast("✓ Exported calendar (.ics).");
+    }
+
+    const exportIcsBtn = document.getElementById("export-ics-btn");
+    const plannerExportIcsBtn = document.getElementById("planner-export-ics-btn");
+    if (exportIcsBtn) exportIcsBtn.addEventListener("click", exportTimetableToIcs);
+    if (plannerExportIcsBtn) plannerExportIcsBtn.addEventListener("click", exportTimetableToIcs);
   }
 
   // ---------------------------------------------------------------------------
-  // Schedule Block Edit & Split ("College Time" -> Periods / Lectures)
+  // Full Edit & Split Modal for Any Calendar Card (Schedule, Event, or Task)
   // ---------------------------------------------------------------------------
   function initBlockModal() {
     const weeklyGrid = document.getElementById("weekly-grid");
@@ -3479,6 +4005,7 @@
     const editCancelBtn = document.getElementById("edit-block-cancel");
     const splitCancelBtn = document.getElementById("split-block-cancel");
     const deleteBtn = document.getElementById("delete-block-btn");
+    const deleteAllBtn = document.getElementById("delete-block-all-btn");
     const errorEl = document.getElementById("block-modal-error");
     const metaEl = document.getElementById("block-modal-meta");
     const titleEl = document.getElementById("block-modal-title");
@@ -3486,15 +4013,24 @@
     const editForm = document.getElementById("form-edit-block");
     const splitForm = document.getElementById("form-split-block");
     const editTitleInput = document.getElementById("edit-block-title");
+    const editCatSelect = document.getElementById("edit-block-category");
+    const editDateInput = document.getElementById("edit-block-date");
+    const editItemTypeWrap = document.getElementById("edit-block-item-type-wrap");
+    const editItemTypeSelect = document.getElementById("edit-block-item-type");
     const editStartInput = document.getElementById("edit-block-start");
     const editEndInput = document.getElementById("edit-block-end");
+    const editAttWrap = document.getElementById("edit-attendance-wrap");
+    const dupDaySelect = document.getElementById("duplicate-block-day");
+    const dupDayBtn = document.getElementById("duplicate-block-btn");
 
     const splitList = document.getElementById("split-periods-list");
     const addPeriodBtn = document.getElementById("add-split-period-btn");
     const tabBtns = Array.from(document.querySelectorAll("[data-block-tab]"));
+    const splitTabBtn = document.querySelector('[data-block-tab="split"]');
 
     if (!weeklyGrid || !backdrop || !editForm || !splitForm) return;
 
+    let selectedKind = "schedule"; // "schedule" | "deadline"
     let selectedBlockId = null;
     let selectedDayIso = null;
     let selectedDayKey = null;
@@ -3532,9 +4068,7 @@
       const removeBtn = row.querySelector(".split-remove-btn");
       if (removeBtn) {
         removeBtn.addEventListener("click", () => {
-          if (splitList.children.length > 1) {
-            row.remove();
-          }
+          if (splitList.children.length > 1) row.remove();
         });
       }
       splitList.appendChild(row);
@@ -3547,20 +4081,87 @@
       selectedDayKey = null;
     }
 
+    function openDeadlineModal(dlId, dayIso, dayKey) {
+      const raw = currentUserData.deadlines.find((d) => d.id === dlId);
+      if (!raw) return;
+      const norm = normalizeDeadline(raw);
+
+      selectedKind = "deadline";
+      selectedBlockId = dlId;
+      selectedDayIso = dayIso || norm.dueDate;
+      selectedDayKey = dayKey || "mon";
+
+      if (splitTabBtn) splitTabBtn.classList.add("hidden");
+      if (editItemTypeWrap) editItemTypeWrap.classList.remove("hidden");
+      if (editAttWrap) editAttWrap.classList.add("hidden");
+      if (deleteAllBtn) deleteAllBtn.classList.add("hidden");
+      if (deleteBtn) deleteBtn.textContent = "Delete";
+
+      if (metaEl) metaEl.textContent = `${norm.itemType === "event" ? "EVENT" : "TASK"} • ${norm.dueDate}`;
+      if (titleEl) titleEl.textContent = norm.title || "Edit Item";
+      if (editTitleInput) editTitleInput.value = norm.title || "";
+      if (editDateInput) editDateInput.value = norm.dueDate || "";
+      if (editItemTypeSelect) editItemTypeSelect.value = norm.itemType;
+      if (editCatSelect) {
+        editCatSelect.value =
+          norm.badgeLabel || (norm.itemType === "event" ? "EXAM" : "DUE");
+      }
+      if (editStartInput) editStartInput.value = norm.startTime || "";
+      if (editEndInput) editEndInput.value = norm.endTime || "";
+      if (dupDaySelect) dupDaySelect.value = selectedDayKey;
+
+      setBlockTab("edit");
+      backdrop.classList.remove("hidden");
+    }
+
     function openBlockModal(schedId, dayIso, dayKey) {
       const block = currentUserData.schedule_items.find((item) => item.id === schedId);
       if (!block) return;
 
+      selectedKind = "schedule";
       selectedBlockId = schedId;
       selectedDayIso = dayIso;
       selectedDayKey = dayKey || block.dayKey || block.day_key;
+
+      const isRecurring = !(block.dateIso || block.date_iso);
+      const isClassBlock =
+        block.category === "lecture" &&
+        String(block.title || "").trim().toLowerCase() !== "college time";
+
+      if (splitTabBtn) splitTabBtn.classList.remove("hidden");
+      if (editItemTypeWrap) editItemTypeWrap.classList.add("hidden");
+      if (editAttWrap) editAttWrap.classList.toggle("hidden", !isClassBlock);
+      if (deleteAllBtn) deleteAllBtn.classList.toggle("hidden", !isRecurring);
+      if (deleteBtn) deleteBtn.textContent = isRecurring ? "Delete (This Day)" : "Delete";
+
+      if (isClassBlock) {
+        const attMap = (currentUserData.preferences && currentUserData.preferences.attendance) || {};
+        const attKey = `${String(block.title || "").trim().toLowerCase()}::${dayIso}`;
+        const curAtt = attMap[attKey] || "";
+        document.querySelectorAll('input[name="edit-attendance"]').forEach((r) => {
+          r.checked = r.value === curAtt;
+        });
+      }
 
       const { start, end } = parseTimeRange(block.time || block.time_label);
       if (metaEl) metaEl.textContent = `${String(selectedDayKey || "").toUpperCase()} • ${dayIso || ""}`;
       if (titleEl) titleEl.textContent = block.title || "Edit Schedule Block";
       if (editTitleInput) editTitleInput.value = block.title || "";
+      if (editDateInput) editDateInput.value = dayIso || "";
       if (editStartInput) editStartInput.value = start;
       if (editEndInput) editEndInput.value = end;
+      if (dupDaySelect) dupDaySelect.value = selectedDayKey || "mon";
+      if (editCatSelect) {
+        const defaultCat =
+          block.badge_label ||
+          block.badgeLabel ||
+          (block.category === "study"
+            ? "STUDY"
+            : block.category === "extracurricular"
+              ? "CLUB"
+              : "CLASS");
+        editCatSelect.value = defaultCat;
+      }
 
       if (splitList) {
         splitList.innerHTML = "";
@@ -3606,10 +4207,22 @@
     }
 
     weeklyGrid.addEventListener("click", (e) => {
-      if (e.target.closest(".deadline-check") || e.target.closest(".sched-title-row")) return;
+      if (
+        e.target.closest(".deadline-check") ||
+        e.target.closest(".sched-title-row") ||
+        e.target.closest(".deadline-delete-btn") ||
+        e.target.closest(".day-add-btn") ||
+        e.target.closest(".day-holiday-btn")
+      ) {
+        return;
+      }
       const card = e.target.closest(".schedule-card.is-clickable");
       if (!card) return;
-      openBlockModal(card.dataset.schedId, card.dataset.dayIso, card.dataset.dayKey);
+      if (card.dataset.dlId) {
+        openDeadlineModal(card.dataset.dlId, card.dataset.dayIso, card.dataset.dayKey);
+      } else if (card.dataset.schedId) {
+        openBlockModal(card.dataset.schedId, card.dataset.dayIso, card.dataset.dayKey);
+      }
     });
 
     weeklyGrid.addEventListener("keydown", (e) => {
@@ -3617,7 +4230,11 @@
       const card = e.target.closest(".schedule-card.is-clickable");
       if (!card) return;
       e.preventDefault();
-      openBlockModal(card.dataset.schedId, card.dataset.dayIso, card.dataset.dayKey);
+      if (card.dataset.dlId) {
+        openDeadlineModal(card.dataset.dlId, card.dataset.dayIso, card.dataset.dayKey);
+      } else if (card.dataset.schedId) {
+        openBlockModal(card.dataset.schedId, card.dataset.dayIso, card.dataset.dayKey);
+      }
     });
 
     [closeBtn, editCancelBtn, splitCancelBtn].forEach((btn) => {
@@ -3630,6 +4247,34 @@
     if (deleteBtn) {
       deleteBtn.addEventListener("click", () => {
         if (!selectedBlockId || !activeUserId) return;
+        if (selectedKind === "deadline") {
+          currentUserData.deadlines = currentUserData.deadlines.filter((d) => d.id !== selectedBlockId);
+          completedDeadlineIds.delete(selectedBlockId);
+          customEntries.deadlines = currentUserData.deadlines;
+        } else {
+          const idx = currentUserData.schedule_items.findIndex((i) => i.id === selectedBlockId);
+          if (idx >= 0) {
+            const target = currentUserData.schedule_items[idx];
+            if (!target.dateIso && !target.date_iso && selectedDayIso) {
+              const ex = Array.isArray(target.excludedDates) ? [...target.excludedDates] : [];
+              if (!ex.includes(selectedDayIso)) ex.push(selectedDayIso);
+              currentUserData.schedule_items[idx] = { ...target, excludedDates: ex };
+            } else {
+              currentUserData.schedule_items.splice(idx, 1);
+            }
+          }
+          customEntries.scheduleItems = currentUserData.schedule_items;
+        }
+        saveUserData(activeUserId, currentUserData);
+        closeBlockModal();
+        refreshAllViews();
+        showToast("✓ Item deleted.");
+      });
+    }
+
+    if (deleteAllBtn) {
+      deleteAllBtn.addEventListener("click", () => {
+        if (!selectedBlockId || !activeUserId || selectedKind !== "schedule") return;
         currentUserData.schedule_items = currentUserData.schedule_items.filter(
           (item) => item.id !== selectedBlockId
         );
@@ -3637,7 +4282,46 @@
         saveUserData(activeUserId, currentUserData);
         closeBlockModal();
         refreshAllViews();
-        showToast("✓ Schedule block deleted.");
+        showToast("✓ Removed from all recurring weeks.");
+      });
+    }
+
+    if (dupDayBtn) {
+      dupDayBtn.addEventListener("click", () => {
+        if (!selectedBlockId || !activeUserId) return;
+        const targetDayKey = dupDaySelect ? dupDaySelect.value : "mon";
+        const dayOffsetMap = { mon: 0, tue: 1, wed: 2, thu: 3, fri: 4, sat: 5, sun: 6 };
+        const monday = getMondayOfWeek(TODAY, currentWeekOffset);
+        const targetIso = formatIsoDate(
+          new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + (dayOffsetMap[targetDayKey] ?? 0))
+        );
+
+        if (selectedKind === "deadline") {
+          const orig = currentUserData.deadlines.find((d) => d.id === selectedBlockId);
+          if (!orig) return;
+          currentUserData.deadlines.push({
+            ...orig,
+            id: slugifyId("dl", orig.title),
+            dueDate: targetIso,
+            due_date: targetIso
+          });
+          customEntries.deadlines = currentUserData.deadlines;
+        } else {
+          const orig = currentUserData.schedule_items.find((s) => s.id === selectedBlockId);
+          if (!orig) return;
+          currentUserData.schedule_items.push({
+            ...orig,
+            id: slugifyId("sched", `${orig.title}_${targetDayKey}`),
+            dayKey: targetDayKey,
+            day_key: targetDayKey,
+            excludedDates: []
+          });
+          customEntries.scheduleItems = currentUserData.schedule_items;
+        }
+        saveUserData(activeUserId, currentUserData);
+        closeBlockModal();
+        refreshAllViews();
+        showToast(`✓ Duplicated to ${targetDayKey.toUpperCase()}.`);
       });
     }
 
@@ -3647,20 +4331,95 @@
       const nextTitle = (editTitleInput?.value || "").trim();
       const nextStart = editStartInput?.value || "";
       const nextEnd = editEndInput?.value || "";
+      const nextCat = editCatSelect ? editCatSelect.value : "CLASS";
+      const nextDate = editDateInput ? editDateInput.value : selectedDayIso;
 
-      if (!nextTitle || !nextStart || !nextEnd || nextStart >= nextEnd) {
+      if (!nextTitle) {
         if (errorEl) {
-          errorEl.textContent = "Enter a valid title and end time after start time.";
+          errorEl.textContent = "Please enter a title.";
           errorEl.classList.remove("hidden");
         }
         return;
       }
 
+      if (selectedKind === "deadline") {
+        const nextItemType = editItemTypeSelect ? editItemTypeSelect.value : "task";
+        const hasTime = Boolean(nextStart);
+        if (nextStart && nextEnd && nextStart >= nextEnd) {
+          if (errorEl) {
+            errorEl.textContent = "End time must be after start time.";
+            errorEl.classList.remove("hidden");
+          }
+          return;
+        }
+        const idx = currentUserData.deadlines.findIndex((d) => d.id === selectedBlockId);
+        if (idx >= 0) {
+          const timeLabel = hasTime
+            ? nextEnd
+              ? `${nextStart}–${nextEnd}`
+              : nextStart
+            : nextItemType === "event"
+              ? "During College"
+              : "11:59 PM";
+          currentUserData.deadlines[idx] = {
+            ...currentUserData.deadlines[idx],
+            title: nextTitle,
+            dueDate: nextDate || currentUserData.deadlines[idx].dueDate,
+            due_date: nextDate || currentUserData.deadlines[idx].due_date,
+            itemType: nextItemType,
+            item_type: nextItemType,
+            startTime: hasTime ? nextStart : null,
+            start_time: hasTime ? nextStart : null,
+            endTime: hasTime ? nextEnd || null : null,
+            end_time: hasTime ? nextEnd || null : null,
+            hasExplicitTime: hasTime,
+            has_explicit_time: hasTime,
+            time: timeLabel,
+            time_label: timeLabel,
+            badgeLabel: nextCat
+          };
+        }
+        customEntries.deadlines = currentUserData.deadlines;
+        saveUserData(activeUserId, currentUserData);
+        closeBlockModal();
+        refreshAllViews();
+        showToast("✓ Item updated.");
+        return;
+      }
+
+      if (!nextStart || !nextEnd || nextStart >= nextEnd) {
+        if (errorEl) {
+          errorEl.textContent = "Enter a valid start and end time.";
+          errorEl.classList.remove("hidden");
+        }
+        return;
+      }
+
+      const catToSched = {
+        CLASS: "lecture",
+        STUDY: "study",
+        CLUB: "extracurricular",
+        EXAM: "deadline",
+        EVENT: "deadline",
+        DUE: "deadline"
+      };
+
       const idx = currentUserData.schedule_items.findIndex((item) => item.id === selectedBlockId);
       if (idx >= 0) {
+        const prev = currentUserData.schedule_items[idx];
+        const checkedAtt = document.querySelector('input[name="edit-attendance"]:checked')?.value;
+        if (checkedAtt && selectedDayIso) {
+          if (!currentUserData.preferences.attendance) {
+            currentUserData.preferences.attendance = {};
+          }
+          const attKey = `${nextTitle.toLowerCase()}::${selectedDayIso}`;
+          currentUserData.preferences.attendance[attKey] = checkedAtt;
+        }
         currentUserData.schedule_items[idx] = {
-          ...currentUserData.schedule_items[idx],
+          ...prev,
           title: nextTitle,
+          category: catToSched[nextCat] || prev.category,
+          badgeLabel: nextCat,
           time: `${nextStart}–${nextEnd}`,
           time_label: `${nextStart}–${nextEnd}`
         };

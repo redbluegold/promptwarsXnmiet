@@ -165,6 +165,10 @@ class _FakeConn:
         if q.startswith("INSERT INTO STUDY_DEADLINES"):
             did, title, sid, due_date, time_label, dtype, weight, completed = params[:8]
             link_code = params[8] if len(params) > 8 else None
+            item_type = params[9] if len(params) > 9 else "task"
+            start_time = params[10] if len(params) > 10 else None
+            end_time = params[11] if len(params) > 11 else None
+            has_explicit_time = params[12] if len(params) > 12 else False
             row = {
                 "id": did,
                 "title": title,
@@ -175,6 +179,10 @@ class _FakeConn:
                 "weight": weight,
                 "completed": completed,
                 "link_code": link_code,
+                "item_type": item_type,
+                "start_time": start_time,
+                "end_time": end_time,
+                "has_explicit_time": has_explicit_time,
             }
             self.store["deadlines"].append(row)
             return _FakeResult([row])
@@ -402,10 +410,25 @@ def test_smart_fallback_deadline_dates_and_subjects():
     res1 = app_module.smart_fallback_deadline("Maths quiz on 25th Dec", anchor)
     assert res1["due_date"] == "2026-12-25"
     assert res1["subject"] == "Maths"
+    assert res1["item_type"] == "event"
+    assert res1["has_explicit_time"] is False
 
     res2 = app_module.smart_fallback_deadline("BEE lab submission tomorrow", anchor)
     assert res2["due_date"] == "2026-12-22"
     assert res2["subject"] == "Electrical"
+    assert res2["item_type"] == "task"
+
+    res3 = app_module.smart_fallback_deadline("Physics Viva at 2pm on 24th Dec", anchor)
+    assert res3["due_date"] == "2026-12-24"
+    assert res3["item_type"] == "event"
+    assert res3["has_explicit_time"] is True
+    assert res3["start_time"] == "14:00"
+    assert res3["end_time"] == "15:00"
+
+    res4 = app_module.smart_fallback_deadline("Chemistry Seminar morning on 26th Dec", anchor)
+    assert res4["item_type"] == "event"
+    assert res4["start_time"] == "09:00"
+    assert res4["end_time"] == "12:00"
 
 
 def test_parse_timetable_accepts_pasted_text(monkeypatch):
