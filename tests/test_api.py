@@ -32,8 +32,21 @@ class _FakeConn:
         if q == "SELECT 1":
             return _FakeResult([{"?column?": 1}])
 
-        if q.startswith("DELETE FROM STUDY_DEADLINES"):
+        if q.startswith("DELETE FROM TELEGRAM_CHAT_HISTORY"):
+            self.store["chat_history"].clear()
+            return _FakeResult()
+        if q.startswith("DELETE FROM USER_CONTEXT_SNAPSHOTS"):
             if params:
+                code = str(params[0])
+                self.store["snapshots"] = [s for s in self.store["snapshots"] if s.get("link_code") != code]
+            else:
+                self.store["snapshots"].clear()
+            return _FakeResult()
+        if q.startswith("DELETE FROM STUDY_DEADLINES"):
+            if "WHERE ID =" in q and len(params) == 2:
+                did, code = str(params[0]), str(params[1])
+                self.store["deadlines"] = [d for d in self.store["deadlines"] if not (d["id"] == did and d.get("link_code") == code)]
+            elif params:
                 code = str(params[0])
                 self.store["deadlines"] = [d for d in self.store["deadlines"] if d.get("link_code") != code]
             else:
@@ -87,6 +100,20 @@ class _FakeConn:
                 ]
                 return _FakeResult(matches[:1])
             return _FakeResult(self.store["topics"])
+
+        if "FROM USER_CONTEXT_SNAPSHOTS" in q and q.startswith("SELECT"):
+            if params:
+                code = str(params[0])
+                matches = [s for s in self.store["snapshots"] if s.get("link_code") == code]
+                return _FakeResult(matches[:1])
+            return _FakeResult(self.store["snapshots"])
+
+        if "FROM TELEGRAM_CHAT_HISTORY" in q and q.startswith("SELECT"):
+            if params:
+                cid = params[0]
+                matches = [c for c in self.store["chat_history"] if c["chat_id"] == cid]
+                return _FakeResult(list(reversed(matches))[:6])
+            return _FakeResult(self.store["chat_history"])
 
         if "FROM TELEGRAM_LINKS" in q and q.startswith("SELECT"):
             if "WHERE LINK_CODE" in q and params:
@@ -155,6 +182,48 @@ class _FakeConn:
             self.store["topics"].append(row)
             return _FakeResult([row])
 
+        if q.startswith("INSERT INTO USER_CONTEXT_SNAPSHOTS"):
+            code, ch, wt, subj = params[:4]
+            self.store["snapshots"] = [s for s in self.store["snapshots"] if s.get("link_code") != code]
+            row = {
+                "link_code": code,
+                "college_hours": getattr(ch, "obj", ch),
+                "weekly_timetable": getattr(wt, "obj", wt),
+                "subjects": getattr(subj, "obj", subj),
+            }
+            self.store["snapshots"].append(row)
+            return _FakeResult([row])
+
+        if q.startswith("INSERT INTO TELEGRAM_CHAT_HISTORY"):
+            cid, role, content = params[:3]
+            row = {"id": len(self.store["chat_history"]) + 1, "chat_id": cid, "role": role, "content": content}
+            self.store["chat_history"].append(row)
+            return _FakeResult([row])
+
+        if q.startswith("UPDATE STUDY_DEADLINES"):
+            if "SET START_TIME =" in q and len(params) == 5:
+                st, et, tl, did, code = params[0], params[1], params[2], params[3], params[4]
+                for d in self.store["deadlines"]:
+                    if d["id"] == did and d.get("link_code") == code:
+                        d["start_time"] = st
+                        d["end_time"] = et
+                        d["has_explicit_time"] = True
+                        d["time_label"] = tl
+                        return _FakeResult([d])
+                return _FakeResult([])
+            if "SET TITLE =" in q and len(params) == 8:
+                nt, nd, ns, ne, nht, ntl, did, code = params
+                for d in self.store["deadlines"]:
+                    if d["id"] == did and d.get("link_code") == code:
+                        d["title"] = nt
+                        d["due_date"] = nd
+                        d["start_time"] = ns
+                        d["end_time"] = ne
+                        d["has_explicit_time"] = nht
+                        d["time_label"] = ntl
+                        return _FakeResult([d])
+                return _FakeResult([])
+
         if q.startswith("INSERT INTO TELEGRAM_LINKS"):
             cid, code = params[:2]
             self.store["telegram_links"] = [l for l in self.store["telegram_links"] if l["chat_id"] != cid]
@@ -202,6 +271,8 @@ class _FakePool:
             "schedule_items": [],
             "preferences": [],
             "telegram_links": [],
+            "snapshots": [],
+            "chat_history": [],
         }
 
     @contextmanager
@@ -458,3 +529,67 @@ def test_parse_timetable_accepts_pasted_text(monkeypatch):
     assert body["provider"] == "Groq"
     assert body["count"] == 1
     assert body["schedule_items"][0]["title"] == "Maths"
+
+
+def test_sync_context_and_callback_query(monkeypatch):
+    fake_pool = _FakePool()
+    monkeypatch.setattr(app_module, "pool", fake_pool)
+    monkeypatch.setattr(app_module, "send_telegram_reply", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_module, "_answer_callback_query", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_module, "_edit_telegram_message", lambda *_args, **_kwargs: None)
+
+    # Unlinked code should be ignored
+    ignored = client.post(
+        "/api/sync-context",
+        json={"code": "STUDY-NEW1", "college_hours": {"start": "09:00", "end": "16:00"}, "weekly_timetable": [], "subjects": []},
+    )
+    assert ignored.status_code == 200
+    assert ignored.json()["status"] == "ignored"
+
+    # Link chat and sync context
+    client.post("/api/telegram", json={"message": {"chat": {"id": 555}, "text": "/connect STUDY-NEW1"}})
+    synced = client.post(
+        "/api/sync-context",
+        json={
+            "code": "STUDY-NEW1",
+            "college_hours": {"start": "09:00", "end": "16:00"},
+            "weekly_timetable": [{"day": "thu", "start_time": "11:00", "end_time": "12:00", "title": "Chemistry", "category": "lecture"}],
+            "subjects": ["Chemistry"],
+        },
+    )
+    assert synced.status_code == 200
+    assert synced.json()["status"] == "synced"
+    assert len(fake_pool.store["snapshots"]) == 1
+
+    # Seed a deadline and test inline callback slot selection
+    fake_pool.store["deadlines"].append(
+        {
+            "id": "dl_tg_cb1",
+            "title": "Chemistry Exam",
+            "subject_id": None,
+            "due_date": "2026-12-24",
+            "time_label": "During College",
+            "type": "Exam",
+            "weight": "Chemistry",
+            "completed": False,
+            "link_code": "STUDY-NEW1",
+            "item_type": "event",
+            "start_time": None,
+            "end_time": None,
+            "has_explicit_time": False,
+        }
+    )
+    cb_resp = client.post(
+        "/api/telegram",
+        json={
+            "callback_query": {
+                "id": "cb1",
+                "data": "slot:dl_tg_cb1:11:00:12:00",
+                "message": {"chat": {"id": 555}, "message_id": 99},
+            }
+        },
+    )
+    assert cb_resp.status_code == 200
+    assert fake_pool.store["deadlines"][0]["start_time"] == "11:00"
+    assert fake_pool.store["deadlines"][0]["end_time"] == "12:00"
+    assert fake_pool.store["deadlines"][0]["has_explicit_time"] is True

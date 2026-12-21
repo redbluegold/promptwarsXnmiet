@@ -130,9 +130,60 @@
     }
   }
 
-  function saveUserData(userId, data) {
+  let contextSyncTimer = null;
+
+  function scheduleContextSync() {
+    if (
+      !activeUserId ||
+      !currentUserData ||
+      currentUserData.telegramConnected !== true ||
+      !currentUserData.telegramLinkCode
+    ) {
+      return;
+    }
+    if (contextSyncTimer) clearTimeout(contextSyncTimer);
+    contextSyncTimer = setTimeout(async () => {
+      try {
+        const collegeHours = (currentUserData.preferences && currentUserData.preferences.collegeHours) || {
+          start: "09:00",
+          end: "16:00"
+        };
+        const weeklyTimetable = (currentUserData.schedule_items || []).map((item) => {
+          const r = parseTimeRangeToMins(item.time || item.time_label);
+          return {
+            id: item.id || "",
+            day: item.dayKey || item.day_key || "mon",
+            start_time: r.startMins !== null ? formatMinutes24(r.startMins) : collegeHours.start,
+            end_time: r.endMins !== null ? formatMinutes24(r.endMins) : collegeHours.end,
+            title: item.title || "",
+            category: item.category || "lecture",
+            subject: item.meta || ""
+          };
+        });
+        const subjects = (currentUserData.subjects || []).map((s) => s.name || s.shortName || s.code);
+
+        await fetch("/api/sync-context", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            code: currentUserData.telegramLinkCode,
+            college_hours: collegeHours,
+            weekly_timetable: weeklyTimetable,
+            subjects
+          })
+        });
+      } catch {
+        // Offline / best-effort context snapshot sync
+      }
+    }, 800);
+  }
+
+  function saveUserData(userId, data, options = {}) {
     if (!userId) return;
     writeRawStorage(getUserDataKey(userId), JSON.stringify(data));
+    if (!options.skipContextSync) {
+      scheduleContextSync();
+    }
   }
 
   let activeUserId = readRawStorage(ACTIVE_USER_KEY, "") || "";
@@ -4578,6 +4629,7 @@
             updateTelegramHeaderButton();
             closeTelegramModal();
             showToast("✓ Telegram Connected");
+            scheduleContextSync();
             syncFromBackend(true);
           }
         } catch {
@@ -4705,17 +4757,52 @@
       }
 
       for (const dl of Array.isArray(data.deadlines) ? data.deadlines : []) {
-        if (dl.id && !seen.has(`dl:${dl.id}`)) {
-          seen.add(`dl:${dl.id}`);
+        if (!dl.id) continue;
+        seen.add(`dl:${dl.id}`);
+        const existingIdx = currentUserData.deadlines.findIndex((x) => x.id === dl.id);
+        if (dl.cancelled === true) {
+          if (existingIdx >= 0) {
+            currentUserData.deadlines.splice(existingIdx, 1);
+            completedDeadlineIds.delete(dl.id);
+            changed = true;
+          }
+          continue;
+        }
+        if (existingIdx >= 0) {
+          const prev = currentUserData.deadlines[existingIdx];
+          const prevDue = prev.dueDate || prev.due_date || "";
+          const nextDue = dl.dueDate || dl.due_date || "";
+          const prevStart = prev.startTime || prev.start_time || null;
+          const nextStart = dl.startTime || dl.start_time || null;
+          const prevEnd = prev.endTime || prev.end_time || null;
+          const nextEnd = dl.endTime || dl.end_time || null;
+          const prevTime = prev.time || prev.time_label || "";
+          const nextTime = dl.time || dl.time_label || "";
+          const prevHasTime = Boolean(prev.hasExplicitTime ?? prev.has_explicit_time);
+          const nextHasTime = Boolean(dl.hasExplicitTime ?? dl.has_explicit_time);
+          if (
+            prev.title !== dl.title ||
+            prevDue !== nextDue ||
+            prevStart !== nextStart ||
+            prevEnd !== nextEnd ||
+            prevTime !== nextTime ||
+            prevHasTime !== nextHasTime ||
+            Boolean(prev.completed) !== Boolean(dl.completed)
+          ) {
+            currentUserData.deadlines[existingIdx] = { ...prev, ...dl };
+            if (dl.completed) completedDeadlineIds.add(dl.id);
+            else completedDeadlineIds.delete(dl.id);
+            changed = true;
+          }
+        } else {
           const dlTitle = String(dl.title || "").trim().toLowerCase();
           const dlDue = dl.dueDate || dl.due_date || "";
-          const exists = currentUserData.deadlines.some(
+          const dupExists = currentUserData.deadlines.some(
             (x) =>
-              x.id === dl.id ||
-              (String(x.title || "").trim().toLowerCase() === dlTitle &&
-                (x.dueDate || x.due_date || "") === dlDue)
+              String(x.title || "").trim().toLowerCase() === dlTitle &&
+              (x.dueDate || x.due_date || "") === dlDue
           );
-          if (!exists) {
+          if (!dupExists) {
             currentUserData.deadlines.push(dl);
             if (dl.completed) completedDeadlineIds.add(dl.id);
             changed = true;
@@ -4724,9 +4811,30 @@
       }
 
       for (const item of Array.isArray(data.scheduleItems) ? data.scheduleItems : []) {
-        if (item.id && !seen.has(`sched:${item.id}`)) {
-          seen.add(`sched:${item.id}`);
-          currentUserData.schedule_items.push(item);
+        if (!item.id) continue;
+        seen.add(`sched:${item.id}`);
+        const sIdx = currentUserData.schedule_items.findIndex((x) => x.id === item.id);
+        if (sIdx >= 0) {
+          const prevS = currentUserData.schedule_items[sIdx];
+          const prevEx = JSON.stringify(prevS.excludedDates || prevS.excluded_dates || []);
+          const nextEx = JSON.stringify(item.excluded_dates || item.excludedDates || []);
+          if (
+            prevEx !== nextEx ||
+            prevS.title !== item.title ||
+            (prevS.time || prevS.time_label) !== (item.time_label || item.time)
+          ) {
+            currentUserData.schedule_items[sIdx] = {
+              ...prevS,
+              ...item,
+              excludedDates: item.excluded_dates || item.excludedDates || []
+            };
+            changed = true;
+          }
+        } else {
+          currentUserData.schedule_items.push({
+            ...item,
+            excludedDates: item.excluded_dates || item.excludedDates || []
+          });
           changed = true;
         }
       }
@@ -4734,7 +4842,7 @@
       if (changed) {
         currentUserData.syncedIds = Array.from(seen);
         currentUserData.preferences.graphFilters = Array.from(activeGraphGroups);
-        saveUserData(activeUserId, currentUserData);
+        saveUserData(activeUserId, currentUserData, { skipContextSync: true });
         refreshAllViews();
       }
     } catch {

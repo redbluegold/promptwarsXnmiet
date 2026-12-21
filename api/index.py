@@ -96,18 +96,37 @@ CREATE TABLE IF NOT EXISTS telegram_links (
     linked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS user_context_snapshots (
+    link_code TEXT PRIMARY KEY,
+    college_hours JSONB NOT NULL DEFAULT '{"start": "09:00", "end": "16:00"}'::jsonb,
+    weekly_timetable JSONB NOT NULL DEFAULT '[]'::jsonb,
+    subjects JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS telegram_chat_history (
+    id BIGSERIAL PRIMARY KEY,
+    chat_id BIGINT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS link_code TEXT;
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS item_type TEXT DEFAULT 'task';
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS start_time TEXT;
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS end_time TEXT;
 ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS has_explicit_time BOOLEAN DEFAULT FALSE;
+ALTER TABLE study_deadlines ADD COLUMN IF NOT EXISTS cancelled BOOLEAN DEFAULT FALSE;
 ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS link_code TEXT;
+ALTER TABLE study_schedule_items ADD COLUMN IF NOT EXISTS excluded_dates JSONB DEFAULT '[]'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_study_topics_subject_id ON study_topics(subject_id);
 CREATE INDEX IF NOT EXISTS idx_study_deadlines_due_date ON study_deadlines(due_date);
 CREATE INDEX IF NOT EXISTS idx_study_deadlines_link_code ON study_deadlines(link_code);
 CREATE INDEX IF NOT EXISTS idx_study_schedule_day_key ON study_schedule_items(day_key);
 CREATE INDEX IF NOT EXISTS idx_study_schedule_link_code ON study_schedule_items(link_code);
+CREATE INDEX IF NOT EXISTS idx_telegram_chat_history_chat_id ON telegram_chat_history(chat_id, id DESC);
 """
 
 
@@ -296,6 +315,7 @@ def call_groq_json(
     prompt: str,
     file_bytes: bytes | None = None,
     mime_type: str | None = None,
+    response_schema: dict[str, Any] | None = None,
 ) -> dict | list:
     """Call Groq OpenAI-compatible chat completions endpoint with strict JSON output."""
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
@@ -311,7 +331,7 @@ def call_groq_json(
 
     if file_bytes and mime_type and mime_type.startswith("image/"):
         b64 = base64.b64encode(file_bytes).decode("utf-8")
-        models_to_try = [("qwen/qwen3.8-27b", "none")]
+        models_to_try = [("qwen/qwen3.8-27b", "none", False)]
         messages: list[dict[str, Any]] = [
             {
                 "role": "user",
@@ -323,19 +343,37 @@ def call_groq_json(
         ]
     elif file_bytes is not None:
         raise RuntimeError("Groq only supports text or image inputs")
+    elif response_schema is not None:
+        models_to_try = [
+            ("openai/gpt-oss-20b", "low", True),
+            ("qwen/qwen3.8-27b", "none", False),
+        ]
+        messages = [{"role": "user", "content": prompt}]
     else:
         models_to_try = [
-            ("qwen/qwen3.8-27b", "none"),
-            ("openai/gpt-oss-20b", "low"),
+            ("qwen/qwen3.8-27b", "none", False),
+            ("openai/gpt-oss-20b", "low", False),
         ]
         messages = [{"role": "user", "content": prompt}]
 
     last_error = "All Groq models failed"
-    for model_name, reasoning_effort in models_to_try:
+    for model_name, reasoning_effort, use_schema in models_to_try:
+        resp_format: dict[str, Any] = (
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "studyos_action",
+                    "strict": True,
+                    "schema": response_schema,
+                },
+            }
+            if use_schema and response_schema is not None
+            else {"type": "json_object"}
+        )
         body: dict[str, Any] = {
             "model": model_name,
             "messages": messages,
-            "response_format": {"type": "json_object"},
+            "response_format": resp_format,
             "reasoning_effort": reasoning_effort,
         }
         try:
@@ -425,6 +463,7 @@ def call_ai_json(
     prompt: str,
     file_bytes: bytes | None = None,
     mime_type: str | None = None,
+    response_schema: dict[str, Any] | None = None,
 ) -> tuple[dict | list, str]:
     """Route AI JSON parsing through Groq and Gemini with explicit provider fallback."""
     is_scanned_pdf = bool(file_bytes and mime_type == "application/pdf")
@@ -439,7 +478,15 @@ def call_ai_json(
 
     groq_err = "not attempted"
     try:
-        return call_groq_json(prompt, file_bytes=file_bytes, mime_type=mime_type), "Groq"
+        return (
+            call_groq_json(
+                prompt,
+                file_bytes=file_bytes,
+                mime_type=mime_type,
+                response_schema=response_schema,
+            ),
+            "Groq",
+        )
     except Exception as exc:
         groq_err = f"{type(exc).__name__}: {exc}"
 
@@ -526,7 +573,8 @@ def get_state(code: str = "") -> dict[str, Any]:
         topics = conn.execute("SELECT * FROM study_topics ORDER BY name").fetchall()
         deadlines = conn.execute(
             "SELECT id, title, subject_id, due_date::text AS due_date, time_label, type, weight, completed, "
-            "COALESCE(item_type, 'task') AS item_type, start_time, end_time, COALESCE(has_explicit_time, FALSE) AS has_explicit_time "
+            "COALESCE(item_type, 'task') AS item_type, start_time, end_time, COALESCE(has_explicit_time, FALSE) AS has_explicit_time, "
+            "COALESCE(cancelled, FALSE) AS cancelled "
             "FROM study_deadlines WHERE link_code = %s ORDER BY due_date ASC",
             (clean_code,),
         ).fetchall()
@@ -548,6 +596,48 @@ def get_state(code: str = "") -> dict[str, Any]:
     }
 
 
+@app.post("/api/sync-context")
+def sync_context_snapshot(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Store opt-in timetable snapshot for a Telegram-linked profile."""
+    clean_code = str(payload.get("code") or "").strip().upper()
+    if not clean_code:
+        return {"status": "ignored", "reason": "missing_code"}
+
+    college_hours = payload.get("college_hours")
+    if not isinstance(college_hours, dict):
+        college_hours = {"start": "09:00", "end": "16:00"}
+    weekly_timetable = payload.get("weekly_timetable")
+    if not isinstance(weekly_timetable, list):
+        weekly_timetable = []
+    subjects = payload.get("subjects")
+    if not isinstance(subjects, list):
+        subjects = []
+
+    db = get_pool()
+    with db.connection() as conn:
+        linked = conn.execute(
+            "SELECT 1 FROM telegram_links WHERE link_code = %s LIMIT 1",
+            (clean_code,),
+        ).fetchone()
+        if not linked:
+            return {"status": "ignored", "reason": "not_linked"}
+
+        conn.execute(
+            """
+            INSERT INTO user_context_snapshots (link_code, college_hours, weekly_timetable, subjects, updated_at)
+            VALUES (%s, %s, %s, %s, NOW())
+            ON CONFLICT (link_code) DO UPDATE SET
+                college_hours = EXCLUDED.college_hours,
+                weekly_timetable = EXCLUDED.weekly_timetable,
+                subjects = EXCLUDED.subjects,
+                updated_at = NOW()
+            """,
+            (clean_code, Jsonb(college_hours), Jsonb(weekly_timetable), Jsonb(subjects)),
+        )
+        conn.commit()
+    return {"status": "synced"}
+
+
 @app.post("/api/reset")
 def reset_all_data(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, str]:
     """Delete StudyOS records (scoped by link_code if provided, or all if omitted)."""
@@ -555,10 +645,17 @@ def reset_all_data(payload: dict[str, Any] | None = Body(default=None)) -> dict[
     db = get_pool()
     with db.connection() as conn:
         if clean_code:
+            conn.execute(
+                "DELETE FROM telegram_chat_history WHERE chat_id IN (SELECT chat_id FROM telegram_links WHERE link_code = %s)",
+                (clean_code,),
+            )
+            conn.execute("DELETE FROM user_context_snapshots WHERE link_code = %s", (clean_code,))
             conn.execute("DELETE FROM study_deadlines WHERE link_code = %s", (clean_code,))
             conn.execute("DELETE FROM study_schedule_items WHERE link_code = %s", (clean_code,))
             conn.execute("DELETE FROM telegram_links WHERE link_code = %s", (clean_code,))
         else:
+            conn.execute("DELETE FROM telegram_chat_history")
+            conn.execute("DELETE FROM user_context_snapshots")
             conn.execute("DELETE FROM study_deadlines")
             conn.execute("DELETE FROM study_schedule_items")
             conn.execute("DELETE FROM study_topics")
@@ -863,15 +960,57 @@ def sync_scores(payload: SyncScoresIn) -> dict[str, Any]:
     return {"status": "synced", "count": synced_count}
 
 
-def send_telegram_reply(chat_id: int | None, text: str) -> None:
-    """Send a Markdown reply back to a Telegram chat, failing silently if unconfigured."""
+def send_telegram_reply(
+    chat_id: int | None,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> None:
+    """Send a Markdown reply (with optional inline keyboard) back to a Telegram chat."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token or chat_id is None:
         return
+    body: dict[str, Any] = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
+    if reply_markup is not None:
+        body["reply_markup"] = reply_markup
     try:
         http_client.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"},
+            json=body,
+            timeout=5.0,
+        )
+    except Exception:
+        pass
+
+
+def _answer_callback_query(callback_query_id: str, text: str = "Updated") -> None:
+    """Acknowledge a Telegram inline button tap."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or not callback_query_id:
+        return
+    try:
+        http_client.post(
+            f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+            json={"callback_query_id": callback_query_id, "text": text},
+            timeout=5.0,
+        )
+    except Exception:
+        pass
+
+
+def _edit_telegram_message(chat_id: int | None, message_id: int | None, text: str) -> None:
+    """Update an existing Telegram bot message after inline button selection."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or chat_id is None or message_id is None:
+        return
+    try:
+        http_client.post(
+            f"https://api.telegram.org/bot{token}/editMessageText",
+            json={
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "parse_mode": "Markdown",
+            },
             timeout=5.0,
         )
     except Exception:
@@ -1166,18 +1305,224 @@ def _resolve_subject_id(conn: Any, subject_hint: str | None) -> str | None:
     return row["id"] if row else None
 
 
+STUDYOS_ACTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "action": {"type": "string", "enum": ["create", "update", "cancel", "delete", "query"]},
+        "target_id": {"type": ["string", "null"]},
+        "title": {"type": ["string", "null"]},
+        "subject": {"type": ["string", "null"]},
+        "item_type": {"type": ["string", "null"], "enum": ["event", "task", None]},
+        "date": {"type": ["string", "null"]},
+        "start_time": {"type": ["string", "null"]},
+        "end_time": {"type": ["string", "null"]},
+        "has_explicit_time": {"type": "boolean"},
+        "inferred_from": {"type": ["string", "null"]},
+        "needs_clarification": {"type": "boolean"},
+        "clarification_options": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "label": {"type": "string"},
+                    "start_time": {"type": "string"},
+                    "end_time": {"type": "string"},
+                },
+                "required": ["label", "start_time", "end_time"],
+            },
+        },
+        "reply_text": {"type": ["string", "null"]},
+        "schedule_items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "title": {"type": "string"},
+                    "day": {"type": "string"},
+                    "start_time": {"type": "string"},
+                    "end_time": {"type": "string"},
+                },
+                "required": ["title", "day", "start_time", "end_time"],
+            },
+        },
+        "exams": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "title": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "due_date": {"type": "string"},
+                    "item_type": {"type": "string", "enum": ["event", "task"]},
+                    "start_time": {"type": ["string", "null"]},
+                    "end_time": {"type": ["string", "null"]},
+                    "has_explicit_time": {"type": "boolean"},
+                },
+                "required": [
+                    "title", "subject", "due_date", "item_type",
+                    "start_time", "end_time", "has_explicit_time",
+                ],
+            },
+        },
+    },
+    "required": [
+        "action", "target_id", "title", "subject", "item_type", "date",
+        "start_time", "end_time", "has_explicit_time", "inferred_from",
+        "needs_clarification", "clarification_options", "reply_text",
+        "schedule_items", "exams",
+    ],
+}
+
+
+def _build_telegram_context(
+    conn: Any,
+    chat_id: int,
+    link_code: str,
+    now_ist: datetime,
+) -> dict[str, Any]:
+    """Assemble compact context packet (IST time, timetable snapshot, upcoming items, recent chat)."""
+    today_ist = now_ist.date()
+    horizon_end = today_ist + timedelta(days=21)
+
+    snap = conn.execute(
+        "SELECT college_hours, weekly_timetable, subjects FROM user_context_snapshots WHERE link_code = %s LIMIT 1",
+        (link_code,),
+    ).fetchone()
+
+    college_hours = (snap or {}).get("college_hours") or {"start": "09:00", "end": "16:00"}
+    weekly_timetable = (snap or {}).get("weekly_timetable") or []
+    subjects = (snap or {}).get("subjects") or []
+
+    dl_rows = conn.execute(
+        """
+        SELECT id, title, due_date::text AS date, start_time, end_time, time_label,
+               COALESCE(item_type, 'task') AS item_type, COALESCE(cancelled, FALSE) AS cancelled
+        FROM study_deadlines
+        WHERE link_code = %s AND COALESCE(cancelled, FALSE) = FALSE
+          AND due_date >= %s AND due_date <= %s
+        ORDER BY due_date ASC
+        LIMIT 30
+        """,
+        (link_code, today_ist.isoformat(), horizon_end.isoformat()),
+    ).fetchall()
+
+    sched_rows = conn.execute(
+        "SELECT id, day_key, category, time_label, title FROM study_schedule_items WHERE link_code = %s LIMIT 40",
+        (link_code,),
+    ).fetchall()
+
+    chat_rows = conn.execute(
+        """
+        SELECT role, content FROM telegram_chat_history
+        WHERE chat_id = %s
+        ORDER BY id DESC
+        LIMIT 6
+        """,
+        (chat_id,),
+    ).fetchall()
+    recent_chat = [{"role": r["role"], "content": r["content"]} for r in reversed(chat_rows)]
+
+    return {
+        "today_ist": {
+            "date": today_ist.isoformat(),
+            "weekday": now_ist.strftime("%A"),
+            "time": now_ist.strftime("%H:%M"),
+        },
+        "college_hours": college_hours,
+        "weekly_timetable": weekly_timetable if weekly_timetable else sched_rows,
+        "subjects": subjects,
+        "upcoming_items": dl_rows,
+        "recent_chat": recent_chat,
+    }
+
+
+def _save_chat_turn(conn: Any, chat_id: int | None, user_text: str, assistant_text: str) -> None:
+    """Persist user/assistant messages and trim per chat_id to the latest 12 rows."""
+    if chat_id is None:
+        return
+    if user_text:
+        conn.execute(
+            "INSERT INTO telegram_chat_history (chat_id, role, content) VALUES (%s, %s, %s)",
+            (chat_id, "user", user_text[:800]),
+        )
+    if assistant_text:
+        conn.execute(
+            "INSERT INTO telegram_chat_history (chat_id, role, content) VALUES (%s, %s, %s)",
+            (chat_id, "assistant", assistant_text[:800]),
+        )
+    conn.execute(
+        """
+        DELETE FROM telegram_chat_history
+        WHERE chat_id = %s
+          AND id NOT IN (
+              SELECT id FROM telegram_chat_history
+              WHERE chat_id = %s
+              ORDER BY id DESC
+              LIMIT 12
+          )
+        """,
+        (chat_id, chat_id),
+    )
+
+
 @app.post("/api/telegram")
 def telegram_webhook(
     payload: dict[str, Any],
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
 ) -> dict[str, bool]:
-    """Handle /today, /start, PDF/photo timetable uploads, and text deadline parsing."""
+    """Handle Telegram pairing, /today, inline callbacks, and context-aware AI scheduling."""
     expected_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
     if expected_secret:
         if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
             x_telegram_bot_api_secret_token, expected_secret
         ):
             raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret.")
+
+    # 0. Handle inline keyboard button taps (callback_query: slot:<item_id>:<HH:MM>:<HH:MM>)
+    cb = payload.get("callback_query")
+    if isinstance(cb, dict):
+        cb_id = str(cb.get("id") or "")
+        cb_data = str(cb.get("data") or "").strip()
+        cb_msg = cb.get("message") or {}
+        cb_chat_id = (cb_msg.get("chat") or {}).get("id")
+        cb_msg_id = cb_msg.get("message_id")
+
+        slot_m = re.fullmatch(r"slot:([^:]+):(\d{2}:\d{2}):(\d{2}:\d{2})", cb_data)
+        if slot_m and cb_chat_id is not None:
+            item_id, s_time, e_time = slot_m.groups()
+            db = get_pool()
+            updated_row = None
+            with db.connection() as conn:
+                link_row = conn.execute(
+                    "SELECT link_code FROM telegram_links WHERE chat_id = %s",
+                    (cb_chat_id,),
+                ).fetchone()
+                if link_row:
+                    updated_row = conn.execute(
+                        """
+                        UPDATE study_deadlines
+                        SET start_time = %s, end_time = %s, has_explicit_time = TRUE, time_label = %s
+                        WHERE id = %s AND link_code = %s
+                        RETURNING title, due_date::text AS due_date
+                        """,
+                        (s_time, e_time, f"{s_time}–{e_time}", item_id, link_row["link_code"]),
+                    ).fetchone()
+                    conn.commit()
+            _answer_callback_query(cb_id, f"Set to {s_time}–{e_time}")
+            if updated_row:
+                _edit_telegram_message(
+                    cb_chat_id,
+                    cb_msg_id,
+                    f"✅ Confirmed *{updated_row['title']}* on *{updated_row['due_date']}* at `{s_time}–{e_time}`.",
+                )
+        else:
+            _answer_callback_query(cb_id, "Done")
+        return {"ok": True}
+
     message = payload.get("message") or payload.get("edited_message") or {}
     text = (message.get("text") or "").strip()
     caption = (message.get("caption") or "").strip()
@@ -1339,52 +1684,182 @@ def telegram_webhook(
     if not file_bytes and not combined_text:
         return {"ok": True}
 
-    # 4. Call AI router (Groq / Gemini) with unified schedule_items + exams schema
+    # 4. Assemble dynamic context packet and call context-aware AI planner
     schedule_items: list[dict[str, Any]] = []
     exams: list[dict[str, Any]] = []
     provider_label = "Groq"
+    parsed_obj: dict[str, Any] | None = None
+
+    with db.connection() as conn:
+        context_packet = _build_telegram_context(conn, chat_id, user_link_code, now_ist) if chat_id is not None else {}
 
     try:
         prompt = (
-            f"Today's date in IST is {today_ist.isoformat()} ({now_ist.strftime('%A')}). "
-            "Extract any recurring class/lecture schedule items AND any exam/event/assignment items from the provided input. "
-            "Return ONLY a JSON object with exact keys:\n"
-            '{"schedule_items": [{"title": "...", "day": "Monday", "start_time": "09:00", "end_time": "10:00"}], '
-            '"exams": [{"title": "short 2-5 word title", "subject": "inferred course name", "due_date": "YYYY-MM-DD", '
-            '"item_type": "event or task", "start_time": "HH:MM or null", "end_time": "HH:MM or null", "has_explicit_time": false}]}.\n'
-            'Set item_type="event" for tests, class tests, exams, quizzes, mid-sems, end-sems, vivas, presentations, practicals, seminars, workshops, or club meetings; '
-            'set item_type="task" for assignments, submissions, journals, homework, forms, or uploads. '
-            "Only set start_time/end_time (24h HH:MM) and has_explicit_time=true if the message explicitly mentions a time; otherwise null and false. "
-            "Use empty arrays [] for any category with no matches. Resolve relative dates using today's IST date."
+            "You are StudyOS, a context-aware academic schedule assistant. "
+            "Use the provided CONTEXT JSON to interpret the user's message or document accurately.\n\n"
+            f"CONTEXT JSON:\n{json.dumps(context_packet, ensure_ascii=False)}\n\n"
+            "REASONING RULES:\n"
+            "1. Resolve relative dates, 'next lab', 'after lunch', or 'that test' using today_ist, weekly_timetable, upcoming_items, and recent_chat.\n"
+            "2. Distinguish events (test, class test, exam, quiz, mid-sem, end-sem, viva, practical, presentation, seminar, workshop, club) -> item_type='event' "
+            "from tasks/submissions (assignment, journal, homework, form, upload) -> item_type='task'.\n"
+            "3. When an event has NO explicit time in the message, check weekly_timetable for that weekday:\n"
+            "   - If ONE matching subject/type block exists (prefer lab/practical for practicals/vivas, lecture for tests/exams), use its start_time/end_time, set has_explicit_time=true, and explain in inferred_from.\n"
+            "   - If MULTIPLE plausible blocks exist (e.g., lecture and lab for the same subject), set needs_clarification=true, provide up to 3 clarification_options ({label, start_time, end_time}), and use college_hours as initial fallback.\n"
+            "   - If NO matching block exists, set start_time=null, end_time=null, has_explicit_time=false (inherits college_hours).\n"
+            "4. Untimed tasks default to 23:59 (has_explicit_time=false) unless tied to a class.\n"
+            "5. Choose action carefully: 'create' (new single item or bulk schedule_items/exams), 'update' (reschedule/change time of an existing upcoming_items entry by target_id), "
+            "'cancel' (cancel an occurrence by target_id on date), 'delete' (remove by target_id), or 'query' (answer schedule questions in reply_text without DB writes).\n"
+            "Return ONLY a valid JSON matching the schema."
         )
         if combined_text:
-            prompt += f"\n\nMESSAGE / CAPTION / DOCUMENT TEXT:\n{combined_text[:15000]}"
+            prompt += f"\n\nUSER INPUT:\n{combined_text[:15000]}"
 
-        parsed, provider_label = call_ai_json(prompt, file_bytes=file_bytes, mime_type=mime_type)
+        parsed, provider_label = call_ai_json(
+            prompt,
+            file_bytes=file_bytes,
+            mime_type=mime_type,
+            response_schema=STUDYOS_ACTION_SCHEMA if not file_bytes else None,
+        )
         if isinstance(parsed, dict):
+            parsed_obj = parsed
             if isinstance(parsed.get("schedule_items"), list):
                 schedule_items = parsed["schedule_items"]
             if isinstance(parsed.get("exams"), list):
                 exams = parsed["exams"]
-            if not exams and parsed.get("title") and parsed.get("due_date"):
-                exams = [parsed]
     except Exception as e:
         print("AI PARSE ERROR:", repr(e))
         if not file_bytes and combined_text:
-            exams = [smart_fallback_deadline(combined_text, today_ist)]
+            fb = smart_fallback_deadline(combined_text, today_ist)
+            parsed_obj = {
+                "action": "create",
+                "target_id": None,
+                "title": fb["title"],
+                "subject": fb["subject"],
+                "item_type": fb["item_type"],
+                "date": fb["due_date"],
+                "start_time": fb["start_time"],
+                "end_time": fb["end_time"],
+                "has_explicit_time": fb["has_explicit_time"],
+                "inferred_from": None,
+                "needs_clarification": False,
+                "clarification_options": [],
+                "reply_text": None,
+                "schedule_items": [],
+                "exams": [],
+            }
             provider_label = "Smart Date Parser (AI unavailable)"
         else:
-            send_telegram_reply(
-                chat_id,
-                f"⚠️ Could not parse uploaded file ({str(e)[:120]})",
-            )
+            err_reply = f"⚠️ Could not parse uploaded file ({str(e)[:120]})"
+            send_telegram_reply(chat_id, err_reply)
             return {"ok": True}
 
     saved_classes = 0
-    saved_exams: list[tuple[str, str, str]] = []
+    saved_exams: list[tuple[str, str, str, str]] = []
     duplicate_exams: list[tuple[str, str]] = []
+    clarification_markup: dict[str, Any] | None = None
+    bot_reply_text: str | None = None
+
+    action = str((parsed_obj or {}).get("action") or "create").strip().lower()
+    target_id = (parsed_obj or {}).get("target_id")
 
     with db.connection() as conn:
+        # Handle query without modifying DB
+        if action == "query" and not schedule_items and not exams:
+            bot_reply_text = str((parsed_obj or {}).get("reply_text") or "📅 Nothing matching found in your schedule.")
+            _save_chat_turn(conn, chat_id, combined_text, bot_reply_text)
+            conn.commit()
+            send_telegram_reply(chat_id, bot_reply_text)
+            return {"ok": True}
+
+        # Handle update / delete / cancel on existing target_id
+        if action == "delete" and target_id:
+            conn.execute("DELETE FROM study_deadlines WHERE id = %s AND link_code = %s", (target_id, user_link_code))
+            conn.execute("DELETE FROM study_schedule_items WHERE id = %s AND link_code = %s", (target_id, user_link_code))
+            bot_reply_text = str((parsed_obj or {}).get("reply_text") or f"🗑️ Removed `{target_id}` from StudyOS.")
+            _save_chat_turn(conn, chat_id, combined_text, bot_reply_text)
+            conn.commit()
+            send_telegram_reply(chat_id, bot_reply_text)
+            return {"ok": True}
+
+        if action == "cancel" and target_id:
+            cancel_date = str((parsed_obj or {}).get("date") or today_ist.isoformat())
+            res_dl = conn.execute(
+                "UPDATE study_deadlines SET cancelled = TRUE WHERE id = %s AND link_code = %s RETURNING title",
+                (target_id, user_link_code),
+            ).fetchone()
+            if not res_dl:
+                sched_row = conn.execute(
+                    "SELECT title, excluded_dates FROM study_schedule_items WHERE id = %s AND link_code = %s",
+                    (target_id, user_link_code),
+                ).fetchone()
+                if sched_row:
+                    ex_dates = list(sched_row.get("excluded_dates") or [])
+                    if cancel_date not in ex_dates:
+                        ex_dates.append(cancel_date)
+                    conn.execute(
+                        "UPDATE study_schedule_items SET excluded_dates = %s WHERE id = %s AND link_code = %s",
+                        (Jsonb(ex_dates), target_id, user_link_code),
+                    )
+            bot_reply_text = str((parsed_obj or {}).get("reply_text") or f"🚫 Cancelled on {cancel_date}.")
+            _save_chat_turn(conn, chat_id, combined_text, bot_reply_text)
+            conn.commit()
+            send_telegram_reply(chat_id, bot_reply_text)
+            return {"ok": True}
+
+        if action == "update" and target_id:
+            u_date = (parsed_obj or {}).get("date")
+            u_start = (parsed_obj or {}).get("start_time")
+            u_end = (parsed_obj or {}).get("end_time")
+            u_has_time = bool((parsed_obj or {}).get("has_explicit_time") and u_start)
+            u_title = (parsed_obj or {}).get("title")
+            existing_target = conn.execute(
+                "SELECT title, due_date::text AS due_date, start_time, end_time, has_explicit_time, item_type "
+                "FROM study_deadlines WHERE id = %s AND link_code = %s",
+                (target_id, user_link_code),
+            ).fetchone()
+            if existing_target:
+                new_title = str(u_title or existing_target["title"])[:120]
+                new_date = u_date if (isinstance(u_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", u_date)) else existing_target["due_date"]
+                new_start = u_start if (isinstance(u_start, str) and re.fullmatch(r"\d{2}:\d{2}", u_start)) else existing_target["start_time"]
+                new_end = u_end if (isinstance(u_end, str) and re.fullmatch(r"\d{2}:\d{2}", u_end)) else existing_target["end_time"]
+                new_has_time = u_has_time or bool(new_start)
+                new_label = f"{new_start}–{new_end}" if (new_has_time and new_start and new_end) else (new_start or existing_target.get("time_label") or "During College")
+                conn.execute(
+                    """
+                    UPDATE study_deadlines
+                    SET title = %s, due_date = %s, start_time = %s, end_time = %s, has_explicit_time = %s, time_label = %s
+                    WHERE id = %s AND link_code = %s
+                    """,
+                    (new_title, new_date, new_start, new_end, new_has_time, new_label, target_id, user_link_code),
+                )
+                inferred = (parsed_obj or {}).get("inferred_from")
+                inf_note = f" — {inferred}" if inferred else ""
+                bot_reply_text = str(
+                    (parsed_obj or {}).get("reply_text")
+                    or f"✏️ Updated *{new_title}* to *{new_date}* ({new_label}){inf_note}."
+                )
+                _save_chat_turn(conn, chat_id, combined_text, bot_reply_text)
+                conn.commit()
+                send_telegram_reply(chat_id, bot_reply_text)
+                return {"ok": True}
+
+        # Convert single-item create response into exams list if exams is empty
+        if not exams and parsed_obj and parsed_obj.get("title") and parsed_obj.get("date"):
+            exams = [
+                {
+                    "title": parsed_obj.get("title"),
+                    "subject": parsed_obj.get("subject") or "General",
+                    "due_date": parsed_obj.get("date"),
+                    "item_type": parsed_obj.get("item_type") or "task",
+                    "start_time": parsed_obj.get("start_time"),
+                    "end_time": parsed_obj.get("end_time"),
+                    "has_explicit_time": parsed_obj.get("has_explicit_time", False),
+                    "inferred_from": parsed_obj.get("inferred_from"),
+                    "needs_clarification": parsed_obj.get("needs_clarification", False),
+                    "clarification_options": parsed_obj.get("clarification_options") or [],
+                }
+            ]
+
         for item in schedule_items:
             if not isinstance(item, dict):
                 continue
@@ -1426,7 +1901,7 @@ def telegram_webhook(
             existing_dl = conn.execute(
                 """
                 SELECT id FROM study_deadlines
-                WHERE link_code = %s AND LOWER(title) = LOWER(%s) AND due_date = %s
+                WHERE link_code = %s AND LOWER(title) = LOWER(%s) AND due_date = %s AND COALESCE(cancelled, FALSE) = FALSE
                 LIMIT 1
                 """,
                 (user_link_code, e_title, e_date),
@@ -1450,6 +1925,7 @@ def telegram_webhook(
             else:
                 time_label = f"{start_time}–{end_time}" if end_time else start_time
 
+            new_dl_id = f"dl_tg_{uuid4().hex[:8]}"
             type_label = "Exam" if item_type == "event" else "Task"
             conn.execute(
                 """
@@ -1460,7 +1936,7 @@ def telegram_webhook(
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
-                    f"dl_tg_{uuid4().hex[:8]}",
+                    new_dl_id,
                     e_title,
                     resolved_subj,
                     e_date,
@@ -1475,25 +1951,51 @@ def telegram_webhook(
                     has_explicit_time,
                 ),
             )
-            saved_exams.append((e_title, subj_clean or "General", e_date))
+            saved_exams.append((e_title, subj_clean or "General", e_date, time_label))
 
+            # Build inline keyboard if ambiguous slots need clarification
+            if ex.get("needs_clarification") and isinstance(ex.get("clarification_options"), list):
+                opts = [
+                    o for o in ex["clarification_options"][:3]
+                    if isinstance(o, dict) and o.get("label") and o.get("start_time") and o.get("end_time")
+                ]
+                if len(opts) >= 2:
+                    clarification_markup = {
+                        "inline_keyboard": [
+                            [
+                                {
+                                    "text": f"{o['label']} ({o['start_time']}–{o['end_time']})",
+                                    "callback_data": f"slot:{new_dl_id}:{o['start_time']}:{o['end_time']}",
+                                }
+                            ]
+                            for o in opts
+                        ]
+                    }
+
+        if duplicate_exams and saved_classes == 0 and len(saved_exams) == 0:
+            dup_t, dup_d = duplicate_exams[0]
+            bot_reply_text = f"ℹ️ Already in StudyOS: {dup_t} ({dup_d})"
+        elif file_bytes or saved_classes > 0 or len(saved_exams) > 1:
+            bot_reply_text = (
+                f"✅ Imported {saved_classes} classes and {len(saved_exams)} items into StudyOS!\n"
+                f"_Parsed via {provider_label}_"
+            )
+        elif len(saved_exams) == 1:
+            t, s, d, tl = saved_exams[0]
+            inferred_note = str((parsed_obj or {}).get("inferred_from") or "").strip()
+            inf_line = f" — {inferred_note}" if inferred_note else ""
+            hint = " Reply 'change to 2 PM' if different." if inferred_note else ""
+            bot_reply_text = (
+                f"✅ Scheduled *{t}* on *{d}, {tl}*{inf_line}.{hint}\n"
+                f"_Parsed via {provider_label}_"
+            )
+        else:
+            bot_reply_text = "ℹ️ No classes or deadlines found in that message."
+
+        _save_chat_turn(conn, chat_id, combined_text, bot_reply_text)
         conn.commit()
 
-    if duplicate_exams and saved_classes == 0 and len(saved_exams) == 0:
-        dup_t, dup_d = duplicate_exams[0]
-        send_telegram_reply(chat_id, f"ℹ️ Already in StudyOS: {dup_t} ({dup_d})")
-    elif file_bytes or saved_classes > 0 or len(saved_exams) > 1:
-        summary = (
-            f"✅ Imported {saved_classes} classes and {len(saved_exams)} exams into StudyOS!\n"
-            f"_Parsed via {provider_label}_"
-        )
-        send_telegram_reply(chat_id, summary)
-    elif len(saved_exams) == 1:
-        t, s, d = saved_exams[0]
-        reply_msg = f"✅ Saved to StudyOS:\n*{t}* ({s})\nDue: {d}\n_Parsed via {provider_label}_"
-        send_telegram_reply(chat_id, reply_msg)
-    else:
-        send_telegram_reply(chat_id, "ℹ️ No classes or deadlines found in that message.")
+    send_telegram_reply(chat_id, bot_reply_text, reply_markup=clarification_markup)
 
     return {"ok": True}
 
