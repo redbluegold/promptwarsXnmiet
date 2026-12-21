@@ -1369,9 +1369,9 @@
 
     const istNow = getIstNowInfo();
 
-    // Determine dynamic hour range [minHour, maxHour] (default 07:00 - 23:00)
-    let minHour = 7;
-    let maxHour = 23;
+    // Determine dynamic hour range [minHour, maxHour] (default 08:00 - 22:00)
+    let minHour = 8;
+    let maxHour = 22;
     days.forEach((day) => {
       day.items.forEach((item) => {
         if (item.isTimedSlot || item.isCollegeContainer) {
@@ -1383,22 +1383,23 @@
     minHour = Math.max(0, minHour);
     maxHour = Math.min(24, Math.max(minHour + 8, maxHour));
 
-    const PX_PER_HOUR = 60;
-    const totalHeight = (maxHour - minHour) * PX_PER_HOUR;
+    const totalHours = maxHour - minHour;
+    const totalHeightExpr = `calc(${totalHours} * var(--hour-height))`;
     const startOffsetMins = minHour * 60;
 
     function buildGutterLabelsHtml(showNowTag) {
       const labels = [];
       for (let h = minHour; h <= maxHour; h++) {
-        const topPx = (h - minHour) * PX_PER_HOUR;
+        const topExpr = `calc(${h - minHour} * var(--hour-height))`;
+        const firstCls = h === minHour ? " is-first-hour" : "";
         labels.push(
-          `<div class="time-gutter-label" style="top: ${topPx}px;">${String(h).padStart(2, "0")}:00</div>`
+          `<div class="time-gutter-label${firstCls}" style="top: ${topExpr};">${String(h).padStart(2, "0")}:00</div>`
         );
       }
       if (showNowTag && istNow.mins >= startOffsetMins && istNow.mins <= maxHour * 60) {
-        const nowTop = istNow.mins - startOffsetMins;
+        const nowHours = (istNow.mins - startOffsetMins) / 60;
         labels.push(
-          `<div class="ta-now-gutter-tag" style="top: ${nowTop}px;">${escapeHtml(istNow.label)}</div>`
+          `<div class="ta-now-gutter-tag" style="top: calc(${nowHours} * var(--hour-height));">${escapeHtml(istNow.label)}</div>`
         );
       }
       return labels.join("");
@@ -1426,11 +1427,13 @@
       })
       .join("");
 
+    let hasAllDayTasks = false;
     const allDayCellsHtml = days
       .map((day) => {
         const untimedTasks = day.items.filter(
           (item) => activeCategories.has(item.category) && item.isDeadline && !item.isTimedSlot
         );
+        if (untimedTasks.length > 0) hasAllDayTasks = true;
         const cards = untimedTasks
           .map((item) => {
             const isDone = completedDeadlineIds.has(item.id);
@@ -1469,9 +1472,9 @@
 
     const hourGridLines = [];
     for (let h = minHour; h < maxHour; h++) {
-      const topPx = (h - minHour) * PX_PER_HOUR;
-      hourGridLines.push(`<div class="ta-hour-line" style="top: ${topPx}px;"></div>`);
-      hourGridLines.push(`<div class="ta-half-line" style="top: ${topPx + 30}px;"></div>`);
+      const offsetH = h - minHour;
+      hourGridLines.push(`<div class="ta-hour-line" style="top: calc(${offsetH} * var(--hour-height));"></div>`);
+      hourGridLines.push(`<div class="ta-half-line" style="top: calc(${offsetH + 0.5} * var(--hour-height));"></div>`);
     }
     const gridLinesHtml = hourGridLines.join("");
 
@@ -1491,117 +1494,105 @@
         );
         assignSideBySideLayout(timedOnly);
 
-        const cardsHtml = visibleItems
-          .map((item) => {
-            const subj = item.subjectId ? subjectById.get(item.subjectId) : null;
-            const isTask = Boolean(item.isDeadline && item.id);
-            const isEvent = Boolean(item.isEvent && item.id);
-            let codeText = "TASK";
-            if (item.badgeLabel) codeText = item.badgeLabel;
-            else if (item.autoPlanned) codeText = "PRIO";
-            else if (subj) codeText = subj.code;
-            else if (isEvent) {
-              codeText = /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical)\b/i.test(String(item.title || "")) ? "EXAM" : "EVENT";
-            } else if (isTask) codeText = "DUE";
-            else if (item.category === "lecture") codeText = "CLASS";
-            else if (item.category === "study") codeText = "STUDY";
-            else if (item.category === "extracurricular") codeText = "CLUB";
+        const untimedCollegeEvents = visibleItems.filter((it) => it.isUntimedCollegeEvent);
+        const regularItems = visibleItems.filter((it) => !it.isUntimedCollegeEvent);
+        const collegeContainer = visibleItems.find((it) => it.isCollegeContainer);
 
-            const dotClass = isEvent ? "dot-amber" : getCategoryDotClass(item.category);
-            const isDone = isTask && completedDeadlineIds.has(item.id);
-            const topPx = Math.max(0, item.effectiveStartMins - startOffsetMins);
-            const durationMins = Math.max(28, item.effectiveEndMins - item.effectiveStartMins);
+        function buildCardHtml(item, inStack = false) {
+          const subj = item.subjectId ? subjectById.get(item.subjectId) : null;
+          const isTask = Boolean(item.isDeadline && item.id);
+          const isEvent = Boolean(item.isEvent && item.id);
+          let codeText = "TASK";
+          if (item.badgeLabel) codeText = item.badgeLabel;
+          else if (item.autoPlanned) codeText = "PRIO";
+          else if (subj) codeText = subj.code;
+          else if (isEvent) {
+            codeText = /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical)\b/i.test(String(item.title || "")) ? "EXAM" : "EVENT";
+          } else if (isTask) codeText = "DUE";
+          else if (item.category === "lecture") codeText = "CLASS";
+          else if (item.category === "study") codeText = "STUDY";
+          else if (item.category === "extracurricular") codeText = "CLUB";
 
-            let posStyle = `top: ${topPx}px; height: ${durationMins}px; left: 3px; width: calc(100% - 6px);`;
-            if (item.isUntimedCollegeEvent) {
-              posStyle = `top: ${topPx + 22}px; height: 46px; left: 8px; width: calc(100% - 14px);`;
-            } else if (!item.isCollegeContainer && item._totalCols > 1) {
-              const pctW = 100 / item._totalCols;
-              const pctL = item._colIndex * pctW;
-              posStyle = `top: ${topPx}px; height: ${durationMins}px; left: calc(${pctL}% + 2px); width: calc(${pctW}% - 4px);`;
+          const dotClass = isEvent ? "dot-amber" : getCategoryDotClass(item.category);
+          const isDone = isTask && completedDeadlineIds.has(item.id);
+          const durationMins = Math.max(30, item.effectiveEndMins - item.effectiveStartMins);
+          const startHours = Math.max(0, (item.effectiveStartMins - startOffsetMins) / 60);
+          const durHours = durationMins / 60;
+          const topExpr = `calc(${startHours} * var(--hour-height))`;
+          const heightExpr = `max(24px, calc(${durHours} * var(--hour-height)))`;
+          const compactCls = durationMins <= 60 ? "is-compact" : "";
+
+          let posStyle = `top: ${topExpr}; height: ${heightExpr}; left: 3px; width: calc(100% - 6px);`;
+          if (inStack) {
+            posStyle = "";
+          } else if (!item.isCollegeContainer && item._totalCols > 1) {
+            const pctW = 100 / item._totalCols;
+            const pctL = item._colIndex * pctW;
+            posStyle = `top: ${topExpr}; height: ${heightExpr}; left: calc(${pctL}% + 2px); width: calc(${pctW}% - 4px);`;
+          }
+
+          const unackConflict = item.hasConflict && !item.conflictAcknowledged;
+          const ackConflict = item.hasConflict && item.conflictAcknowledged;
+          const conflictCls = unackConflict ? "has-unack-conflict" : ackConflict ? "has-ack-conflict" : "";
+          const conflictBtn = item.hasConflict
+            ? `<button type="button" class="conflict-pill open-conflict-btn" title="Resolve conflict">!</button>`
+            : "";
+
+          let attendanceHtml = "";
+          if (codeText === "CLASS" && !item.isCollegeContainer) {
+            const attStats = getSubjectAttendanceStats(item.title);
+            if (attStats) {
+              attendanceHtml = `<span class="attendance-chip ${attStats.pct < 75 ? "is-low" : ""}">${attStats.pct}%</span>`;
             }
+          }
 
-            const unackConflict = item.hasConflict && !item.conflictAcknowledged;
-            const ackConflict = item.hasConflict && item.conflictAcknowledged;
-            const conflictCls = unackConflict ? "has-unack-conflict" : ackConflict ? "has-ack-conflict" : "";
-            const conflictBtn = item.hasConflict
-              ? `<button type="button" class="conflict-pill open-conflict-btn" title="Resolve conflict">!</button>`
-              : "";
-
-            let attendanceHtml = "";
-            if (codeText === "CLASS" && !item.isCollegeContainer) {
-              const attStats = getSubjectAttendanceStats(item.title);
-              if (attStats) {
-                attendanceHtml = `<span class="attendance-chip ${attStats.pct < 75 ? "is-low" : ""}">${attStats.pct}%</span>`;
-              }
-            }
-
-            if (isEvent) {
-              return `
-                <div
-                  class="ta-event-card is-clickable sched-event-card ${item.isUntimedCollegeEvent ? "sched-college-sub" : ""} ${conflictCls}"
-                  style="${posStyle}"
-                  draggable="true"
-                  data-drag-kind="deadline"
-                  data-dl-id="${escapeHtml(item.id)}"
-                  data-day-iso="${escapeHtml(day.isoDate)}"
-                  data-day-key="${escapeHtml(day.key)}"
-                  role="button"
-                  tabindex="0"
-                >
-                  <div class="sched-top-row">
-                    <span class="sched-time-group">
-                      <span class="status-dot ${dotClass}"></span>
-                      <span class="sched-time">${escapeHtml(item.time)}</span>
-                    </span>
-                    <span class="sched-code-group">
-                      ${conflictBtn}
-                      <span class="sched-code">${escapeHtml(codeText)}</span>
-                      <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
-                    </span>
-                  </div>
-                  <div class="sched-title">${escapeHtml(item.title)}</div>
-                </div>
-              `;
-            }
-
-            if (isTask) {
-              return `
-                <div
-                  class="ta-event-card is-clickable ${isDone ? "deadline-done" : ""} ${conflictCls}"
-                  style="${posStyle}"
-                  draggable="true"
-                  data-drag-kind="deadline"
-                  data-dl-id="${escapeHtml(item.id)}"
-                  data-day-iso="${escapeHtml(day.isoDate)}"
-                  data-day-key="${escapeHtml(day.key)}"
-                  role="button"
-                  tabindex="0"
-                >
-                  <div class="sched-top-row">
-                    <span class="sched-time-group">
-                      <span class="status-dot ${dotClass}"></span>
-                      <span class="sched-time">${escapeHtml(item.time)}</span>
-                    </span>
-                    <span class="sched-code-group">
-                      ${conflictBtn}
-                      <span class="sched-code">${escapeHtml(codeText)}</span>
-                      <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
-                    </span>
-                  </div>
-                  <label class="sched-title-row">
-                    <input type="checkbox" class="deadline-check" data-deadline-id="${escapeHtml(item.id)}" ${isDone ? "checked" : ""} />
-                    <span class="sched-title deadline-strike">${escapeHtml(item.title)}</span>
-                  </label>
-                </div>
-              `;
-            }
-
+          if (item.isCollegeContainer) {
             return `
               <div
-                class="ta-event-card ${item.id ? "is-clickable" : ""} ${item.isCollegeContainer ? "is-college-container" : ""} ${conflictCls}"
+                class="ta-event-card ${item.id ? "is-clickable" : ""} is-college-container ${conflictCls}"
                 style="${posStyle}"
                 ${item.id ? `draggable="true" data-drag-kind="schedule" data-sched-id="${escapeHtml(item.id)}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}" role="button" tabindex="0"` : ""}
+              >
+                <div class="ta-college-band-label">
+                  <span>${escapeHtml(item.time)} · College</span>
+                </div>
+              </div>
+            `;
+          }
+
+          if (inStack) {
+            return `
+              <div
+                class="ta-college-stack-card is-clickable ${conflictCls}"
+                draggable="true"
+                data-drag-kind="deadline"
+                data-dl-id="${escapeHtml(item.id)}"
+                data-day-iso="${escapeHtml(day.isoDate)}"
+                data-day-key="${escapeHtml(day.key)}"
+                role="button"
+                tabindex="0"
+              >
+                <span class="status-dot ${dotClass}"></span>
+                <span class="sched-title">${escapeHtml(item.title)}</span>
+                ${conflictBtn}
+                <span class="sched-code">${escapeHtml(codeText)}</span>
+                <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
+              </div>
+            `;
+          }
+
+          if (isEvent) {
+            return `
+              <div
+                class="ta-event-card is-clickable sched-event-card ${compactCls} ${conflictCls}"
+                style="${posStyle}"
+                draggable="true"
+                data-drag-kind="deadline"
+                data-dl-id="${escapeHtml(item.id)}"
+                data-day-iso="${escapeHtml(day.isoDate)}"
+                data-day-key="${escapeHtml(day.key)}"
+                role="button"
+                tabindex="0"
               >
                 <div class="sched-top-row">
                   <span class="sched-time-group">
@@ -1610,19 +1601,87 @@
                   </span>
                   <span class="sched-code-group">
                     ${conflictBtn}
-                    ${attendanceHtml}
                     <span class="sched-code">${escapeHtml(codeText)}</span>
+                    <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
                   </span>
                 </div>
                 <div class="sched-title">${escapeHtml(item.title)}</div>
               </div>
             `;
-          })
-          .join("");
+          }
+
+          if (isTask) {
+            return `
+              <div
+                class="ta-event-card is-clickable ${compactCls} ${isDone ? "deadline-done" : ""} ${conflictCls}"
+                style="${posStyle}"
+                draggable="true"
+                data-drag-kind="deadline"
+                data-dl-id="${escapeHtml(item.id)}"
+                data-day-iso="${escapeHtml(day.isoDate)}"
+                data-day-key="${escapeHtml(day.key)}"
+                role="button"
+                tabindex="0"
+              >
+                <div class="sched-top-row">
+                  <span class="sched-time-group">
+                    <span class="status-dot ${dotClass}"></span>
+                    <span class="sched-time">${escapeHtml(item.time)}</span>
+                  </span>
+                  <span class="sched-code-group">
+                    ${conflictBtn}
+                    <span class="sched-code">${escapeHtml(codeText)}</span>
+                    <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
+                  </span>
+                </div>
+                <label class="sched-title-row">
+                  <input type="checkbox" class="deadline-check" data-deadline-id="${escapeHtml(item.id)}" ${isDone ? "checked" : ""} />
+                  <span class="sched-title deadline-strike">${escapeHtml(item.title)}</span>
+                </label>
+              </div>
+            `;
+          }
+
+          const studyCls = item.category === "study" || codeText === "PRIO" ? "sched-study-card" : "";
+          return `
+            <div
+              class="ta-event-card ${item.id ? "is-clickable" : ""} ${studyCls} ${compactCls} ${conflictCls}"
+              style="${posStyle}"
+              ${item.id ? `draggable="true" data-drag-kind="schedule" data-sched-id="${escapeHtml(item.id)}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}" role="button" tabindex="0"` : ""}
+            >
+              <div class="sched-top-row">
+                <span class="sched-time-group">
+                  <span class="status-dot ${dotClass}"></span>
+                  <span class="sched-time">${escapeHtml(item.time)}</span>
+                </span>
+                <span class="sched-code-group">
+                  ${conflictBtn}
+                  ${attendanceHtml}
+                  <span class="sched-code">${escapeHtml(codeText)}</span>
+                </span>
+              </div>
+              <div class="sched-title">${escapeHtml(item.title)}</div>
+            </div>
+          `;
+        }
+
+        let stackHtml = "";
+        if (untimedCollegeEvents.length > 0) {
+          const anchorMins = collegeContainer ? collegeContainer.effectiveStartMins : untimedCollegeEvents[0].effectiveStartMins;
+          const anchorHours = Math.max(0, (anchorMins - startOffsetMins) / 60);
+          stackHtml = `
+            <div class="ta-college-events-stack" style="top: calc(${anchorHours} * var(--hour-height) + 18px);">
+              ${untimedCollegeEvents.map((ev) => buildCardHtml(ev, true)).join("")}
+            </div>
+          `;
+        }
+
+        const cardsHtml = regularItems.map((item) => buildCardHtml(item, false)).join("") + stackHtml;
 
         let nowLineHtml = "";
         if (day.isToday && istNow.mins >= startOffsetMins && istNow.mins <= maxHour * 60) {
-          nowLineHtml = `<div class="ta-now-line" style="top: ${istNow.mins - startOffsetMins}px;"></div>`;
+          const nowHours = (istNow.mins - startOffsetMins) / 60;
+          nowLineHtml = `<div class="ta-now-line" style="top: calc(${nowHours} * var(--hour-height));"></div>`;
         }
 
         const cls = ["ta-day-body"];
@@ -1630,7 +1689,7 @@
         if (day.isHoliday) cls.push("is-holiday");
 
         return `
-          <div class="${cls.join(" ")}" style="height: ${totalHeight}px;" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}">
+          <div class="${cls.join(" ")}" style="height: ${totalHeightExpr};" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}">
             ${gridLinesHtml}
             ${cardsHtml}
             ${nowLineHtml}
@@ -1639,21 +1698,27 @@
       })
       .join("");
 
+    const allDayRowHtml = hasAllDayTasks
+      ? `
+        <div class="time-gutter-allday time-gutter-left">Due</div>
+        ${allDayCellsHtml}
+        <div class="time-gutter-allday time-gutter-right">Due</div>
+      `
+      : "";
+
     grid.innerHTML = `
       <div class="time-axis-grid">
         <div class="time-gutter-corner time-gutter-left">IST</div>
         ${headersHtml}
         <div class="time-gutter-corner time-gutter-right">IST</div>
 
-        <div class="time-gutter-allday time-gutter-left">Due</div>
-        ${allDayCellsHtml}
-        <div class="time-gutter-allday time-gutter-right">Due</div>
+        ${allDayRowHtml}
 
-        <div class="time-gutter-body time-gutter-left" style="height: ${totalHeight}px;">
+        <div class="time-gutter-body time-gutter-left" style="height: ${totalHeightExpr};">
           ${buildGutterLabelsHtml(hasTodayInWeek)}
         </div>
         ${dayBodiesHtml}
-        <div class="time-gutter-body time-gutter-right" style="height: ${totalHeight}px;">
+        <div class="time-gutter-body time-gutter-right" style="height: ${totalHeightExpr};">
           ${buildGutterLabelsHtml(hasTodayInWeek)}
         </div>
       </div>
@@ -4226,6 +4291,8 @@
     if (savedBtn && popover) {
       savedBtn.addEventListener("click", (e) => {
         e.stopPropagation();
+        const userMenuDropdown = document.getElementById("user-menu-dropdown");
+        if (userMenuDropdown) userMenuDropdown.classList.add("hidden");
         const isOpen = !popover.classList.contains("hidden");
         popover.classList.toggle("hidden", isOpen);
         savedBtn.setAttribute("aria-expanded", String(!isOpen));
@@ -4235,6 +4302,28 @@
         if (!popover.classList.contains("hidden") && !popover.contains(e.target) && e.target !== savedBtn) {
           popover.classList.add("hidden");
           savedBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+    }
+
+    const userMenuBtn = document.getElementById("user-menu-btn");
+    const userMenuDropdown = document.getElementById("user-menu-dropdown");
+    if (userMenuBtn && userMenuDropdown) {
+      userMenuBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (popover) {
+          popover.classList.add("hidden");
+          if (savedBtn) savedBtn.setAttribute("aria-expanded", "false");
+        }
+        const isOpen = !userMenuDropdown.classList.contains("hidden");
+        userMenuDropdown.classList.toggle("hidden", isOpen);
+        userMenuBtn.setAttribute("aria-expanded", String(!isOpen));
+      });
+
+      document.addEventListener("click", (e) => {
+        if (!userMenuDropdown.classList.contains("hidden") && !userMenuDropdown.contains(e.target) && !userMenuBtn.contains(e.target)) {
+          userMenuDropdown.classList.add("hidden");
+          userMenuBtn.setAttribute("aria-expanded", "false");
         }
       });
     }
@@ -5056,7 +5145,7 @@
     if (!btn || !label) return;
     const isConnected = Boolean(currentUserData.telegramLinkCode && currentUserData.telegramConnected);
     btn.classList.toggle("is-connected", isConnected);
-    label.textContent = isConnected ? "Telegram Connected" : "Connect Telegram";
+    label.textContent = isConnected ? "Connected" : "Telegram";
   }
 
   function initTelegramModal() {

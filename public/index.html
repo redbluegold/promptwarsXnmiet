@@ -121,11 +121,11 @@
             aria-controls="privacy-popover"
             title="Local storage status & backup"
           >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
               <path d="M7 11V7a5 5 0 0 1 10 0v4" />
             </svg>
-            <span>Saved Locally</span>
+            <span>Local</span>
           </button>
 
           <div id="privacy-popover" class="privacy-popover hidden" role="dialog" aria-label="Local Storage Backup">
@@ -167,21 +167,32 @@
           title="Connect your personal Telegram bot"
         >
           <span class="tg-status-dot" aria-hidden="true"></span>
-          <span id="connect-telegram-label">Connect Telegram</span>
+          <span id="connect-telegram-label">Telegram</span>
         </button>
 
-        <div id="active-user-pill" class="active-user-pill" title="Active local profile">
-          <span id="active-user-avatar" class="user-avatar" aria-hidden="true">K</span>
-          <span id="active-user-name" class="user-pill-name">Kanak</span>
+        <div class="user-menu-wrap">
+          <button
+            type="button"
+            id="user-menu-btn"
+            class="active-user-pill user-menu-btn"
+            aria-expanded="false"
+            aria-controls="user-menu-dropdown"
+            title="Profile actions"
+          >
+            <span id="active-user-avatar" class="user-avatar" aria-hidden="true">K</span>
+            <span id="active-user-name" class="user-pill-name">Kanak</span>
+            <span class="user-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="user-menu-dropdown" class="user-menu-dropdown hidden" role="menu">
+            <button type="button" id="logout-btn" class="user-menu-item" role="menuitem">
+              Switch User
+            </button>
+            <button type="button" id="reset-all-btn" class="user-menu-item danger-text" role="menuitem">
+              Reset Everything
+            </button>
+          </div>
         </div>
 
-        <button type="button" id="logout-btn" class="reset-trigger-btn" title="Log out or switch local profile">
-          Switch User
-        </button>
-
-        <button type="button" id="reset-all-btn" class="reset-trigger-btn" title="Clear current profile data and restart setup">
-          Reset Everything
-        </button>
         <button type="button" id="nav-add-btn" class="add-trigger-btn nav-add-btn" aria-haspopup="dialog">+ Add</button>
       </div>
     </div>
