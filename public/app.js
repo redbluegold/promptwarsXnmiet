@@ -1072,18 +1072,41 @@
         })
         .map((item) => ({ ...item }));
 
-      const collegeBlock = rawSchedItems.find(
-        (it) => String(it.title || "").trim().toLowerCase() === "college time"
-      );
+      const EXTRACURRICULAR_RE = /\b(badminton|football|cricket|basketball|tennis|swim(?:ming)?|gym|workout|movie|cinema|film|sport|sports|club|drama|rehearsal|music|dance|match|outing|dinner|lunch|party|hangout|gaming|personal|leisure)\b/i;
+      const ACADEMIC_EVENT_RE = /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical|presentation|lab|lecture|class)\b/i;
+      const STUDY_KW_RE = /\b(self[\s-]?study|study|revision|revise|prep|mock\s+test|practice)\b/i;
+
+      function isCollegeContainerTitle(title, itemObj) {
+        if (itemObj && (itemObj.is_container || itemObj.isContainer)) return true;
+        return /\bcollege\s*(time|hours)\b/i.test(String(title || ""));
+      }
+
+      function inferScheduleCategory(item) {
+        const rawCat = String(item.category || "lecture").toLowerCase();
+        const title = String(item.title || "");
+        if (EXTRACURRICULAR_RE.test(title) && !ACADEMIC_EVENT_RE.test(title)) {
+          return "extracurricular";
+        }
+        if (["extracurricular", "club", "sport", "personal", "leisure"].includes(rawCat)) {
+          return "extracurricular";
+        }
+        if (rawCat === "exam") return "exam";
+        if (rawCat === "study" || STUDY_KW_RE.test(title)) return "study";
+        return rawCat;
+      }
+
+      const collegeBlock = rawSchedItems.find((it) => isCollegeContainerTitle(it.title, it));
       const collegeWindowStr = collegeBlock ? collegeBlock.time : `${defaultCollege.start}–${defaultCollege.end}`;
       const collegeRange = parseTimeRangeToMins(collegeWindowStr);
       const collegeStartMins = collegeRange.startMins ?? 9 * 60;
 
       const items = rawSchedItems.map((item) => {
-        const isCollegeContainer = String(item.title || "").trim().toLowerCase() === "college time";
+        const isCollegeContainer = isCollegeContainerTitle(item.title, item);
         const { startMins, endMins } = parseTimeRangeToMins(item.time);
+        const normalizedCat = isCollegeContainer ? item.category : inferScheduleCategory(item);
         return {
           ...item,
+          category: normalizedCat,
           isCollegeContainer,
           effectiveStartMins: startMins ?? 9 * 60,
           effectiveEndMins: endMins ?? (startMins !== null ? startMins + 60 : 10 * 60),
@@ -1148,8 +1171,24 @@
 
       items.sort((a, b) => a.effectiveStartMins - b.effectiveStartMins);
 
+      const nonAcademicCats = new Set(["extracurricular", "club", "sport", "personal", "leisure", "study"]);
+      const collegeContainerItem = items.find((it) => it.isCollegeContainer);
+
       for (let i = 0; i < items.length; i++) {
         if (!items[i].isTimedSlot) continue;
+        // Rule A/B/C: Check overlap with active (non-holiday) College Time container
+        if (!isHoliday && collegeContainerItem) {
+          const catI = String(items[i].category || "").toLowerCase();
+          const isNonAcademic = nonAcademicCats.has(catI) && !items[i].isEvent;
+          if (
+            isNonAcademic &&
+            items[i].effectiveStartMins < collegeContainerItem.effectiveEndMins &&
+            collegeContainerItem.effectiveStartMins < items[i].effectiveEndMins
+          ) {
+            items[i].hasConflict = true;
+            items[i].conflictsWithCollege = true;
+          }
+        }
         for (let j = i + 1; j < items.length; j++) {
           if (!items[j].isTimedSlot) continue;
           if (
@@ -1201,16 +1240,48 @@
   function detectConflictsForUser(days) {
     const conflicts = [];
     const seenPairs = new Set();
+    const nonAcademicCats = new Set(["extracurricular", "club", "sport", "personal", "leisure", "study"]);
 
     (days || []).forEach((day) => {
-      if (day.isHoliday) return;
+      // Rule A: Holiday bypass — ignore College Time conflicts on holidays
+      const collegeContainer = day.isHoliday
+        ? null
+        : day.items.find((it) => it.isCollegeContainer);
       const timed = day.items.filter(
         (it) => !it.isCollegeContainer && !it.isUntimedCollegeEvent && it.isTimedSlot
       );
 
       for (let i = 0; i < timed.length; i++) {
+        const a = timed[i];
+        // Rule C: Outside-college / non-academic blocks DO conflict with active College Time
+        if (collegeContainer) {
+          const catA = String(a.category || "").toLowerCase();
+          const isNonAcademic = nonAcademicCats.has(catA) && !a.isEvent;
+          if (
+            isNonAcademic &&
+            a.effectiveStartMins < collegeContainer.effectiveEndMins &&
+            collegeContainer.effectiveStartMins < a.effectiveEndMins
+          ) {
+            if (!(a.conflictAcknowledged && collegeContainer.conflictAcknowledged) && !a.conflictAcknowledged) {
+              const idA = String(a.id || a.title);
+              const idB = String(collegeContainer.id || collegeContainer.title);
+              const pairKey = [day.isoDate, idA, idB].sort().join("|");
+              if (!seenPairs.has(pairKey)) {
+                seenPairs.add(pairKey);
+                conflicts.push({
+                  kind: "college",
+                  date: day.isoDate,
+                  dayKey: day.key,
+                  a,
+                  b: collegeContainer
+                });
+              }
+            }
+          }
+        }
+
+        // Rule B: Academic-vs-academic (or any two foreground blocks) conflict with each other
         for (let j = i + 1; j < timed.length; j++) {
-          const a = timed[i];
           const b = timed[j];
           if (a.effectiveStartMins < b.effectiveEndMins && b.effectiveStartMins < a.effectiveEndMins) {
             if (a.conflictAcknowledged && b.conflictAcknowledged) continue;
@@ -1415,13 +1486,15 @@
         if (day.isHoliday) cls.push("is-holiday");
         return `
           <div class="${cls.join(" ")}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}">
-            <span class="day-name">${escapeHtml(day.label)}</span>
-            <span class="day-header-actions">
-              ${day.isHoliday ? '<span class="holiday-pill">Holiday</span>' : ""}
-              <button type="button" class="day-holiday-btn" data-holiday-date="${escapeHtml(day.isoDate)}" title="${day.isHoliday ? "Unmark holiday" : "Mark as Holiday / No College"}">${day.isHoliday ? "✓" : "○"}</button>
-              <button type="button" class="day-add-btn" data-add-date="${escapeHtml(day.isoDate)}" title="Quick-add event or task">+</button>
+            <span class="ta-day-header-left">
+              <span class="day-name">${escapeHtml(day.label)}</span>
+              ${day.isHoliday ? '<span class="holiday-pill">Off</span>' : ""}
             </span>
             <span class="day-date">${escapeHtml(day.dateLabel)}</span>
+            <span class="ta-day-hover-actions">
+              <button type="button" class="day-holiday-btn" data-holiday-date="${escapeHtml(day.isoDate)}" title="${day.isHoliday ? "Unmark holiday" : "Mark Day as Holiday"}">${day.isHoliday ? "✓" : "○"}</button>
+              <button type="button" class="day-add-btn" data-add-date="${escapeHtml(day.isoDate)}" title="Quick-add event or task">+</button>
+            </span>
           </div>
         `;
       })
@@ -1497,30 +1570,46 @@
         const untimedCollegeEvents = visibleItems.filter((it) => it.isUntimedCollegeEvent);
         const regularItems = visibleItems.filter((it) => !it.isUntimedCollegeEvent);
         const collegeContainer = visibleItems.find((it) => it.isCollegeContainer);
+        const hideCollegeBandLabel = Boolean(
+          collegeContainer &&
+          timedOnly.some(
+            (it) =>
+              it.effectiveStartMins < collegeContainer.effectiveStartMins + 35 &&
+              it.effectiveEndMins > collegeContainer.effectiveStartMins
+          )
+        );
+
+        function buildCardTooltip(item, codeText) {
+          const parts = [item.title];
+          if (item.time) parts.push(item.time);
+          if (codeText) parts.push(codeText);
+          if (item.venue) parts.push(item.venue);
+          return parts.join(" · ");
+        }
 
         function buildCardHtml(item, inStack = false) {
           const subj = item.subjectId ? subjectById.get(item.subjectId) : null;
           const isTask = Boolean(item.isDeadline && item.id);
           const isEvent = Boolean(item.isEvent && item.id);
-          let codeText = "TASK";
+          let codeText = "CLASS";
           if (item.badgeLabel) codeText = item.badgeLabel;
           else if (item.autoPlanned) codeText = "PRIO";
           else if (subj) codeText = subj.code;
           else if (isEvent) {
             codeText = /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical)\b/i.test(String(item.title || "")) ? "EXAM" : "EVENT";
           } else if (isTask) codeText = "DUE";
-          else if (item.category === "lecture") codeText = "CLASS";
+          else if (item.category === "exam") codeText = "EXAM";
           else if (item.category === "study") codeText = "STUDY";
           else if (item.category === "extracurricular") codeText = "CLUB";
 
-          const dotClass = isEvent ? "dot-amber" : getCategoryDotClass(item.category);
           const isDone = isTask && completedDeadlineIds.has(item.id);
           const durationMins = Math.max(30, item.effectiveEndMins - item.effectiveStartMins);
           const startHours = Math.max(0, (item.effectiveStartMins - startOffsetMins) / 60);
           const durHours = durationMins / 60;
           const topExpr = `calc(${startHours} * var(--hour-height))`;
           const heightExpr = `max(24px, calc(${durHours} * var(--hour-height)))`;
-          const compactCls = durationMins <= 60 ? "is-compact" : "";
+          const tallCls = durationMins >= 85 ? "is-tall" : "";
+          const tooltipAttr = `title="${escapeHtml(buildCardTooltip(item, codeText))}"`;
 
           let posStyle = `top: ${topExpr}; height: ${heightExpr}; left: 3px; width: calc(100% - 6px);`;
           if (inStack) {
@@ -1551,11 +1640,10 @@
               <div
                 class="ta-event-card ${item.id ? "is-clickable" : ""} is-college-container ${conflictCls}"
                 style="${posStyle}"
+                ${tooltipAttr}
                 ${item.id ? `draggable="true" data-drag-kind="schedule" data-sched-id="${escapeHtml(item.id)}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}" role="button" tabindex="0"` : ""}
               >
-                <div class="ta-college-band-label">
-                  <span>${escapeHtml(item.time)} · College</span>
-                </div>
+                ${hideCollegeBandLabel ? "" : `<div class="ta-college-band-label">College</div>`}
               </div>
             `;
           }
@@ -1564,6 +1652,7 @@
             return `
               <div
                 class="ta-college-stack-card is-clickable ${conflictCls}"
+                ${tooltipAttr}
                 draggable="true"
                 data-drag-kind="deadline"
                 data-dl-id="${escapeHtml(item.id)}"
@@ -1572,9 +1661,7 @@
                 role="button"
                 tabindex="0"
               >
-                <span class="status-dot ${dotClass}"></span>
                 <span class="sched-title">${escapeHtml(item.title)}</span>
-                ${conflictBtn}
                 <span class="sched-code">${escapeHtml(codeText)}</span>
                 <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
               </div>
@@ -1584,8 +1671,9 @@
           if (isEvent) {
             return `
               <div
-                class="ta-event-card is-clickable sched-event-card ${compactCls} ${conflictCls}"
+                class="ta-event-card is-clickable sched-exam-card ${tallCls} ${conflictCls}"
                 style="${posStyle}"
+                ${tooltipAttr}
                 draggable="true"
                 data-drag-kind="deadline"
                 data-dl-id="${escapeHtml(item.id)}"
@@ -1594,17 +1682,8 @@
                 role="button"
                 tabindex="0"
               >
-                <div class="sched-top-row">
-                  <span class="sched-time-group">
-                    <span class="status-dot ${dotClass}"></span>
-                    <span class="sched-time">${escapeHtml(item.time)}</span>
-                  </span>
-                  <span class="sched-code-group">
-                    ${conflictBtn}
-                    <span class="sched-code">${escapeHtml(codeText)}</span>
-                    <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
-                  </span>
-                </div>
+                ${conflictBtn}
+                <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
                 <div class="sched-title">${escapeHtml(item.title)}</div>
               </div>
             `;
@@ -1613,8 +1692,9 @@
           if (isTask) {
             return `
               <div
-                class="ta-event-card is-clickable ${compactCls} ${isDone ? "deadline-done" : ""} ${conflictCls}"
+                class="ta-event-card is-clickable sched-exam-card ${tallCls} ${isDone ? "deadline-done" : ""} ${conflictCls}"
                 style="${posStyle}"
+                ${tooltipAttr}
                 draggable="true"
                 data-drag-kind="deadline"
                 data-dl-id="${escapeHtml(item.id)}"
@@ -1623,17 +1703,8 @@
                 role="button"
                 tabindex="0"
               >
-                <div class="sched-top-row">
-                  <span class="sched-time-group">
-                    <span class="status-dot ${dotClass}"></span>
-                    <span class="sched-time">${escapeHtml(item.time)}</span>
-                  </span>
-                  <span class="sched-code-group">
-                    ${conflictBtn}
-                    <span class="sched-code">${escapeHtml(codeText)}</span>
-                    <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
-                  </span>
-                </div>
+                ${conflictBtn}
+                <button type="button" class="deadline-delete-btn" data-deadline-id="${escapeHtml(item.id)}" title="Delete">×</button>
                 <label class="sched-title-row">
                   <input type="checkbox" class="deadline-check" data-deadline-id="${escapeHtml(item.id)}" ${isDone ? "checked" : ""} />
                   <span class="sched-title deadline-strike">${escapeHtml(item.title)}</span>
@@ -1642,25 +1713,21 @@
             `;
           }
 
-          const studyCls = item.category === "study" || codeText === "PRIO" ? "sched-study-card" : "";
+          let variantCls = "";
+          if (item.category === "exam") variantCls = "sched-exam-card";
+          else if (item.category === "study" || codeText === "PRIO") variantCls = "sched-study-card";
+          else if (item.category === "extracurricular") variantCls = "sched-club-card";
+
           return `
             <div
-              class="ta-event-card ${item.id ? "is-clickable" : ""} ${studyCls} ${compactCls} ${conflictCls}"
+              class="ta-event-card ${item.id ? "is-clickable" : ""} ${variantCls} ${tallCls} ${conflictCls}"
               style="${posStyle}"
+              ${tooltipAttr}
               ${item.id ? `draggable="true" data-drag-kind="schedule" data-sched-id="${escapeHtml(item.id)}" data-day-iso="${escapeHtml(day.isoDate)}" data-day-key="${escapeHtml(day.key)}" role="button" tabindex="0"` : ""}
             >
-              <div class="sched-top-row">
-                <span class="sched-time-group">
-                  <span class="status-dot ${dotClass}"></span>
-                  <span class="sched-time">${escapeHtml(item.time)}</span>
-                </span>
-                <span class="sched-code-group">
-                  ${conflictBtn}
-                  ${attendanceHtml}
-                  <span class="sched-code">${escapeHtml(codeText)}</span>
-                </span>
-              </div>
+              ${conflictBtn}
               <div class="sched-title">${escapeHtml(item.title)}</div>
+              ${attendanceHtml}
             </div>
           `;
         }
@@ -1670,7 +1737,7 @@
           const anchorMins = collegeContainer ? collegeContainer.effectiveStartMins : untimedCollegeEvents[0].effectiveStartMins;
           const anchorHours = Math.max(0, (anchorMins - startOffsetMins) / 60);
           stackHtml = `
-            <div class="ta-college-events-stack" style="top: calc(${anchorHours} * var(--hour-height) + 18px);">
+            <div class="ta-college-events-stack" style="top: calc(${anchorHours} * var(--hour-height) + ${hideCollegeBandLabel ? "2px" : "18px"});">
               ${untimedCollegeEvents.map((ev) => buildCardHtml(ev, true)).join("")}
             </div>
           `;
@@ -3769,6 +3836,26 @@
       });
     }
 
+    // Auto-select category as user types in Tab 3 title
+    if (schedTitleInput && schedCatSelect) {
+      let userManuallyPickedCat = false;
+      schedCatSelect.addEventListener("change", () => {
+        userManuallyPickedCat = true;
+      });
+      schedTitleInput.addEventListener("input", () => {
+        if (userManuallyPickedCat) return;
+        const val = schedTitleInput.value.trim();
+        if (!val) return;
+        if (/\b(badminton|football|cricket|basketball|tennis|swim(?:ming)?|gym|workout|movie|cinema|film|sport|sports|club|drama|rehearsal|music|dance|match|outing|dinner|party|hangout|gaming|personal|leisure)\b/i.test(val)) {
+          schedCatSelect.value = "extracurricular";
+        } else if (/\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical)\b/i.test(val)) {
+          schedCatSelect.value = "exam";
+        } else if (/\b(self[\s-]?study|study|revision|revise|prep|mock\s+test|practice)\b/i.test(val)) {
+          schedCatSelect.value = "study";
+        }
+      });
+    }
+
     // Save Tab 3: Class / Extracurricular
     if (schedForm) {
       schedForm.addEventListener("submit", (e) => {
@@ -3776,7 +3863,7 @@
         clearError();
 
         const title = schedTitleInput.value.trim();
-        const category = schedCatSelect.value;
+        let category = schedCatSelect.value;
         const dayKey = schedDaySelect.value;
         const start = schedStartInput.value;
         const end = schedEndInput.value;
@@ -3790,14 +3877,31 @@
           return;
         }
 
-        customEntries.scheduleItems.push({
+        // Guardrail: never label obvious sports/movies/clubs as lecture
+        if (
+          category === "lecture" &&
+          /\b(badminton|football|cricket|basketball|tennis|gym|workout|movie|cinema|film|sport|club|drama|rehearsal|music|dance|match|outing|dinner)\b/i.test(title)
+        ) {
+          category = "extracurricular";
+        }
+
+        const newId = slugifyId("sched", `${title}-${dayKey}-${start}`);
+        const metaMap = {
+          lecture: "Custom Class",
+          exam: "Exam / Test",
+          study: "Study Block",
+          extracurricular: "Custom Club"
+        };
+        const newEntry = {
+          id: newId,
           dayKey,
           category,
           time: `${start}–${end}`,
           title,
           subjectId: null,
-          meta: category === "lecture" ? "Custom Class" : "Custom Club"
-        });
+          meta: metaMap[category] || "Custom Block"
+        };
+        customEntries.scheduleItems.push(newEntry);
 
         writeStorage(STORAGE_KEYS.customEntries, JSON.stringify(customEntries));
 
@@ -3811,6 +3915,7 @@
         schedTitleInput.value = "";
         refreshAllViews();
         closeModal();
+        checkAndPromptConflicts();
       });
     }
   }
@@ -5590,9 +5695,18 @@
       const targetItem = conflict.b.isEvent || conflict.b.isDeadline ? conflict.b : conflict.a;
       const dur = Math.max(30, Math.min(120, targetItem.effectiveEndMins - targetItem.effectiveStartMins));
       const busy = (dayObj ? dayObj.items : [])
-        .filter((it) => !it.isCollegeContainer && !it.isUntimedCollegeEvent && it.isTimedSlot && it.id !== targetItem.id)
-        .map((it) => [it.effectiveStartMins, it.effectiveEndMins])
-        .sort((x, y) => x[0] - y[0]);
+        .filter((it) => {
+          if (it.isUntimedCollegeEvent || !it.isTimedSlot || it.id === targetItem.id) return false;
+          if (it.isCollegeContainer) {
+            return conflict.kind === "college" && !dayObj.isHoliday;
+          }
+          return true;
+        })
+        .map((it) => [it.effectiveStartMins, it.effectiveEndMins]);
+      if (conflict.kind === "college" && conflict.b && conflict.b.isCollegeContainer) {
+        busy.push([conflict.b.effectiveStartMins, conflict.b.effectiveEndMins]);
+      }
+      busy.sort((x, y) => x[0] - y[0]);
 
       const slots = [];
       let cursor = 8 * 60;
@@ -5642,7 +5756,10 @@
       const hasClassOverlap =
         (c.a.category === "lecture" && !c.a.isCollegeContainer) ||
         (c.b.category === "lecture" && !c.b.isCollegeContainer);
+      const isCollegeOverlap = c.kind === "college" || Boolean(c.a.isCollegeContainer || c.b.isCollegeContainer);
       if (cancelClassBtn) cancelClassBtn.classList.toggle("hidden", !hasClassOverlap);
+      const markHolidayBtn = document.getElementById("conflict-mark-holiday-btn");
+      if (markHolidayBtn) markHolidayBtn.classList.toggle("hidden", !isCollegeOverlap);
 
       backdrop.classList.remove("hidden");
     }
@@ -5782,6 +5899,22 @@
         currentIdx += 1;
         renderCurrentConflict();
         showToast(`✓ Cancelled ${classItem.title} on ${c.date} only.`);
+      });
+    }
+
+    const markHolidayBtn = document.getElementById("conflict-mark-holiday-btn");
+    if (markHolidayBtn) {
+      markHolidayBtn.addEventListener("click", () => {
+        const c = queue[currentIdx];
+        if (!c || !activeUserId) return;
+        const prefs = currentUserData.preferences || {};
+        const holidays = Array.isArray(prefs.holidays) ? [...prefs.holidays] : [];
+        if (!holidays.includes(c.date)) holidays.push(c.date);
+        currentUserData.preferences = { ...prefs, holidays };
+        saveUserData(activeUserId, currentUserData);
+        currentIdx += 1;
+        renderCurrentConflict();
+        showToast(`✓ Marked ${c.date} as Holiday.`);
       });
     }
 

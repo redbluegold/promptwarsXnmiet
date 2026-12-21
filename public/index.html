@@ -668,8 +668,10 @@
           <div class="form-field">
             <label for="add-sched-category" class="form-label">Category</label>
             <select id="add-sched-category" class="frost-select">
-              <option value="lecture">Lecture</option>
-              <option value="extracurricular">Extracurricular</option>
+              <option value="lecture">Class / Period</option>
+              <option value="exam">Exam / Test</option>
+              <option value="study">Study Block</option>
+              <option value="extracurricular">Extracurricular / Personal</option>
             </select>
           </div>
           <div class="form-field">
@@ -1120,6 +1122,9 @@
           </button>
           <button type="button" id="conflict-cancel-class-btn" class="ghost-btn danger-ghost-btn hidden">
             Cancel This Class Only
+          </button>
+          <button type="button" id="conflict-mark-holiday-btn" class="ghost-btn hidden">
+            Mark Day as Holiday
           </button>
           <button type="button" id="conflict-custom-edit-btn" class="ghost-btn">
             Custom Edit

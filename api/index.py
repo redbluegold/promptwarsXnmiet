@@ -2415,13 +2415,45 @@ def _parse_time_range_mins(range_str: str | None) -> tuple[int | None, int | Non
     return s_m, e_m
 
 
+_COLLEGE_CONTAINER_RE = re.compile(r"\bcollege\s*(time|hours)\b", re.IGNORECASE)
+_EXTRACURRICULAR_KEYWORDS_RE = re.compile(
+    r"\b(badminton|football|cricket|basketball|tennis|swim(?:ming)?|gym|workout|movie|cinema|film|sport|sports|club|drama|rehearsal|music|dance|match|outing|dinner|lunch|party|hangout|gaming|personal|leisure)\b",
+    re.IGNORECASE,
+)
+_ACADEMIC_KEYWORDS_RE = re.compile(
+    r"\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical|presentation|lab|lecture|class)\b",
+    re.IGNORECASE,
+)
+_NON_ACADEMIC_CATEGORIES = {"club", "extracurricular", "sport", "personal", "leisure", "study"}
+_ACADEMIC_CATEGORIES = {"class", "lecture", "lab", "practical", "exam", "test", "quiz", "viva", "presentation", "event"}
+
+
+def _is_college_container(item: dict[str, Any]) -> bool:
+    if item.get("is_container") or item.get("isContainer"):
+        return True
+    return bool(_COLLEGE_CONTAINER_RE.search(str(item.get("title") or "")))
+
+
+def _infer_schedule_category(title: str, raw_cat: Any = None) -> str:
+    cat = str(raw_cat or "").strip().lower()
+    if _EXTRACURRICULAR_KEYWORDS_RE.search(title or "") and not _ACADEMIC_KEYWORDS_RE.search(title or ""):
+        return "extracurricular"
+    if cat in {"extracurricular", "club", "sport", "personal", "leisure"}:
+        return "extracurricular"
+    if cat in _ACADEMIC_CATEGORIES:
+        return cat
+    return cat or "lecture"
+
+
 def find_conflicts(
     new_items: list[dict[str, Any]],
     existing_items: list[dict[str, Any]],
+    holiday_dates: set[str] | list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect hard and soft time overlaps between timed items on the same calendar date."""
+    """Detect time overlaps with smart College Time container rules."""
     conflicts: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
+    holidays = set(holiday_dates or [])
 
     for a in new_items:
         if a.get("cancelled"):
@@ -2436,6 +2468,9 @@ def find_conflicts(
 
         a_id = str(a.get("id") or a.get("title") or "")
         a_ack = bool(a.get("conflict_acknowledged"))
+        a_is_container = _is_college_container(a)
+        a_cat = _infer_schedule_category(str(a.get("title") or ""), a.get("category") or a.get("type"))
+        a_is_non_academic = a_cat in _NON_ACADEMIC_CATEGORIES
 
         for b in existing_items:
             if b.get("cancelled"):
@@ -2455,6 +2490,18 @@ def find_conflicts(
             if b_end is None or b_end <= b_start:
                 b_end = min(23 * 60 + 59, b_start + 60)
 
+            b_is_container = _is_college_container(b)
+            b_cat = _infer_schedule_category(str(b.get("title") or ""), b.get("category") or b.get("type"))
+            b_is_non_academic = b_cat in _NON_ACADEMIC_CATEGORIES
+
+            # Rule A/B/C for College Time container overlaps
+            if a_is_container or b_is_container:
+                if a_date in holidays:
+                    continue
+                other_is_non_academic = a_is_non_academic if b_is_container else b_is_non_academic
+                if not other_is_non_academic:
+                    continue
+
             b_ack = bool(b.get("conflict_acknowledged"))
             if a_ack and b_ack:
                 continue
@@ -2465,10 +2512,15 @@ def find_conflicts(
                     continue
                 seen_pairs.add(pair)
                 b_title_low = str(b.get("title") or "").strip().lower()
-                is_soft = b_title_low in {"college time", "self-study window"}
+                if a_is_container or b_is_container:
+                    kind = "college"
+                elif b_title_low == "self-study window":
+                    kind = "soft"
+                else:
+                    kind = "hard"
                 conflicts.append(
                     {
-                        "kind": "soft" if is_soft else "hard",
+                        "kind": kind,
                         "date": a_date,
                         "new_id": a_id,
                         "new_title": a.get("title"),
