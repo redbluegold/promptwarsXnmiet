@@ -184,6 +184,9 @@
             <span class="user-caret" aria-hidden="true">▾</span>
           </button>
           <div id="user-menu-dropdown" class="user-menu-dropdown hidden" role="menu">
+            <button type="button" id="auto-fix-cats-btn" class="user-menu-item" role="menuitem">
+              Auto-Fix Categories
+            </button>
             <button type="button" id="logout-btn" class="user-menu-item" role="menuitem">
               Switch User
             </button>
@@ -668,11 +671,15 @@
           <div class="form-field">
             <label for="add-sched-category" class="form-label">Category</label>
             <select id="add-sched-category" class="frost-select">
-              <option value="lecture">Class / Period</option>
-              <option value="exam">Exam / Test</option>
-              <option value="study">Study Block</option>
-              <option value="extracurricular">Extracurricular / Personal</option>
+              <option value="AUTO" selected>Auto (Smart)</option>
+              <option value="CLASS">Class / Period</option>
+              <option value="EXAM">Exam / Test</option>
+              <option value="STUDY">Study Block</option>
+              <option value="DUE">Assignment / Due</option>
+              <option value="CLUB">Club / Sport</option>
+              <option value="PERSONAL">Personal / Leisure</option>
             </select>
+            <span id="add-sched-cat-hint" class="form-hint hidden"></span>
           </div>
           <div class="form-field">
             <label for="add-sched-day" class="form-label">Day of Week</label>
@@ -858,12 +865,12 @@
           <div class="form-field">
             <label for="edit-block-category" class="form-label">Category</label>
             <select id="edit-block-category" class="frost-select">
-              <option value="CLASS">CLASS</option>
-              <option value="EXAM">EXAM</option>
-              <option value="EVENT">EVENT</option>
-              <option value="STUDY">STUDY</option>
-              <option value="DUE">DUE</option>
-              <option value="CLUB">CLUB</option>
+              <option value="CLASS">CLASS — Lecture / Period</option>
+              <option value="EXAM">EXAM — Test / Quiz / Viva</option>
+              <option value="STUDY">STUDY — Revision / Prep</option>
+              <option value="DUE">DUE — Assignment / Task</option>
+              <option value="CLUB">CLUB — Sport / Extracurricular</option>
+              <option value="PERSONAL">PERSONAL — Leisure / Errand</option>
             </select>
           </div>
           <div class="form-field">
@@ -888,6 +895,17 @@
           <div class="form-field">
             <label for="edit-block-end" class="form-label">End Time</label>
             <input type="time" id="edit-block-end" class="frost-input" />
+          </div>
+        </div>
+
+        <div id="edit-personal-meta-wrap" class="form-row-2 hidden">
+          <div class="form-field">
+            <label for="edit-block-venue" class="form-label">Location / Venue</label>
+            <input type="text" id="edit-block-venue" class="frost-input" placeholder="e.g. Indoor Court / PVR" maxlength="80" />
+          </div>
+          <div class="form-field">
+            <label for="edit-block-notes" class="form-label">Notes</label>
+            <input type="text" id="edit-block-notes" class="frost-input" placeholder="Optional details" maxlength="120" />
           </div>
         </div>
 

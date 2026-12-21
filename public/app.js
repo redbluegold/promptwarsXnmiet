@@ -1072,6 +1072,82 @@
         })
         .map((item) => ({ ...item }));
 
+      const CATEGORY_SYNONYMS = {
+        CLASS: "CLASS", LECTURE: "CLASS", LAB: "CLASS", PRACTICAL: "CLASS", TUTORIAL: "CLASS", PERIOD: "CLASS", COURSE: "CLASS",
+        EXAM: "EXAM", TEST: "EXAM", QUIZ: "EXAM", VIVA: "EXAM", PRESENTATION: "EXAM", ASSESSMENT: "EXAM", MIDSEM: "EXAM", ENDSEM: "EXAM",
+        STUDY: "STUDY", REVISION: "STUDY", PREP: "STUDY", SELF_STUDY: "STUDY", "SELF-STUDY": "STUDY", FOCUS: "STUDY",
+        DUE: "DUE", TASK: "DUE", ASSIGNMENT: "DUE", HOMEWORK: "DUE", SUBMISSION: "DUE", DEADLINE: "DUE",
+        CLUB: "CLUB", EXTRACURRICULAR: "CLUB", SPORT: "CLUB", SPORTS: "CLUB", CLUBS: "CLUB", WORKSHOP: "CLUB", EVENT: "CLUB", REHEARSAL: "CLUB", HACKATHON: "CLUB",
+        PERSONAL: "PERSONAL", LEISURE: "PERSONAL", HOBBY: "PERSONAL", GYM: "PERSONAL", WORKOUT: "PERSONAL", MOVIE: "PERSONAL", ERRAND: "PERSONAL", SOCIAL: "PERSONAL", HEALTH: "PERSONAL"
+      };
+
+      const CANONICAL_LABELS = {
+        CLASS: "Class / Period",
+        EXAM: "Exam / Test",
+        STUDY: "Study Block",
+        DUE: "Assignment / Due",
+        CLUB: "Extracurricular",
+        PERSONAL: "Personal / Leisure"
+      };
+
+      function normalizeCategory(rawCategory, fallback = "PERSONAL") {
+        const token = String(rawCategory || "").trim().toUpperCase().replace(/\s+/g, "_");
+        if (!token) return fallback;
+        return CATEGORY_SYNONYMS[token] || fallback;
+      }
+
+      function canonicalToInternalCategory(canon) {
+        const c = normalizeCategory(canon, "PERSONAL");
+        if (c === "CLASS") return "lecture";
+        if (c === "EXAM") return "exam";
+        if (c === "STUDY") return "study";
+        if (c === "DUE") return "deadline";
+        return "extracurricular";
+      }
+
+      function getLearnedCategoriesMap() {
+        if (!currentUserData.learnedCategories || typeof currentUserData.learnedCategories !== "object") {
+          currentUserData.learnedCategories = {};
+        }
+        return currentUserData.learnedCategories;
+      }
+
+      function normalizeTitleKey(title) {
+        return String(title || "").trim().toLowerCase().replace(/\s+/g, " ");
+      }
+
+      function classifyLocally(title) {
+        const key = normalizeTitleKey(title);
+        if (!key) return null;
+        const learned = getLearnedCategoriesMap();
+        if (learned[key]) {
+          const cat = normalizeCategory(learned[key]);
+          return { category: cat, reason: "Learned from your correction" };
+        }
+        if (/\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical|presentation)\b/i.test(key)) {
+          return { category: "EXAM", reason: "Assessment keyword" };
+        }
+        if (/\b(assignment|submission|submit|journal|homework|hw|deadline|due)\b/i.test(key)) {
+          return { category: "DUE", reason: "Submission keyword" };
+        }
+        if (/\b(self[\s-]?study|revision|revise|prep|practice|focus\s+block)\b/i.test(key)) {
+          return { category: "STUDY", reason: "Study/revision keyword" };
+        }
+        if (/\b(badminton|football|cricket|basketball|tennis|swim(?:ming)?|club|drama|rehearsal|music|dance|hackathon|workshop|match|sport|sports)\b/i.test(key)) {
+          return { category: "CLUB", reason: "Club/sport/extracurricular" };
+        }
+        if (/\b(movie|cinema|film|gym|workout|outing|dinner|lunch|party|hangout|errand|doctor|dentist|rest|nap|personal)\b/i.test(key)) {
+          return { category: "PERSONAL", reason: "Personal/leisure" };
+        }
+        const knownSubjs = (currentUserData.subjects || []).map((s) => String(s.name || s.shortName || "").trim().toLowerCase()).filter(Boolean);
+        for (const s of knownSubjs) {
+          if (s && (key.includes(s) || s.includes(key))) {
+            return { category: "CLASS", reason: `Matches subject: ${s}` };
+          }
+        }
+        return null;
+      }
+
       const EXTRACURRICULAR_RE = /\b(badminton|football|cricket|basketball|tennis|swim(?:ming)?|gym|workout|movie|cinema|film|sport|sports|club|drama|rehearsal|music|dance|match|outing|dinner|lunch|party|hangout|gaming|personal|leisure)\b/i;
       const ACADEMIC_EVENT_RE = /\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical|presentation|lab|lecture|class)\b/i;
       const STUDY_KW_RE = /\b(self[\s-]?study|study|revision|revise|prep|mock\s+test|practice)\b/i;
@@ -1082,7 +1158,12 @@
       }
 
       function inferScheduleCategory(item) {
-        const rawCat = String(item.category || "lecture").toLowerCase();
+        const key = normalizeTitleKey(item.title);
+        const learned = getLearnedCategoriesMap();
+        if (key && learned[key]) {
+          return canonicalToInternalCategory(learned[key]);
+        }
+        const rawCat = String(item.badgeLabel || item.badge_label || item.category || "lecture").toLowerCase();
         const title = String(item.title || "");
         if (EXTRACURRICULAR_RE.test(title) && !ACADEMIC_EVENT_RE.test(title)) {
           return "extracurricular";
@@ -3836,34 +3917,114 @@
       });
     }
 
-    // Auto-select category as user types in Tab 3 title
+    // Smart Auto-Detect Category (Learned Memory -> Known Subjects -> AI Micro-Classifier)
+    const schedCatHint = document.getElementById("add-sched-cat-hint");
+    let schedCatUserLocked = false;
+    let schedClassifyTimer = null;
+
+    function resolveLocalCategoryHint(title) {
+      const key = String(title || "").trim().toLowerCase().replace(/\s+/g, " ");
+      if (!key) return null;
+      const learned = (currentUserData.learnedCategories && typeof currentUserData.learnedCategories === "object")
+        ? currentUserData.learnedCategories
+        : {};
+      if (learned[key]) {
+        return { category: learned[key], reason: "Learned memory" };
+      }
+      if (/\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical|presentation)\b/i.test(key)) {
+        return { category: "EXAM", reason: "Assessment" };
+      }
+      if (/\b(assignment|submission|submit|journal|homework|hw|deadline|due)\b/i.test(key)) {
+        return { category: "DUE", reason: "Submission" };
+      }
+      if (/\b(self[\s-]?study|revision|revise|prep|practice|focus\s+block)\b/i.test(key)) {
+        return { category: "STUDY", reason: "Study block" };
+      }
+      if (/\b(badminton|football|cricket|basketball|tennis|swim(?:ming)?|club|drama|rehearsal|music|dance|hackathon|workshop|match|sport|sports)\b/i.test(key)) {
+        return { category: "CLUB", reason: "Club / Sport" };
+      }
+      if (/\b(movie|cinema|film|gym|workout|outing|dinner|lunch|party|hangout|errand|doctor|dentist|rest|nap|personal)\b/i.test(key)) {
+        return { category: "PERSONAL", reason: "Personal / Leisure" };
+      }
+      const knownSubjs = (currentUserData.subjects || []).map((s) => String(s.name || s.shortName || "").trim().toLowerCase()).filter(Boolean);
+      for (const s of knownSubjs) {
+        if (s && (key.includes(s) || s.includes(key))) {
+          return { category: "CLASS", reason: `Matches subject: ${s}` };
+        }
+      }
+      return null;
+    }
+
+    function setSchedCatHint(text) {
+      if (!schedCatHint) return;
+      if (!text) {
+        schedCatHint.textContent = "";
+        schedCatHint.classList.add("hidden");
+      } else {
+        schedCatHint.textContent = text;
+        schedCatHint.classList.remove("hidden");
+      }
+    }
+
+    async function classifyWithServer(title, startTime, endTime) {
+      try {
+        const res = await fetch("/api/classify-item", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title,
+            start_time: startTime || null,
+            end_time: endTime || null,
+            known_subjects: (currentUserData.subjects || []).map((s) => s.name || s.shortName).filter(Boolean),
+            learned_examples: currentUserData.learnedCategories || {}
+          })
+        });
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      }
+    }
+
     if (schedTitleInput && schedCatSelect) {
-      let userManuallyPickedCat = false;
       schedCatSelect.addEventListener("change", () => {
-        userManuallyPickedCat = true;
+        schedCatUserLocked = schedCatSelect.value !== "AUTO";
+        if (!schedCatUserLocked) setSchedCatHint("");
       });
       schedTitleInput.addEventListener("input", () => {
-        if (userManuallyPickedCat) return;
+        if (schedCatUserLocked) return;
         const val = schedTitleInput.value.trim();
-        if (!val) return;
-        if (/\b(badminton|football|cricket|basketball|tennis|swim(?:ming)?|gym|workout|movie|cinema|film|sport|sports|club|drama|rehearsal|music|dance|match|outing|dinner|party|hangout|gaming|personal|leisure)\b/i.test(val)) {
-          schedCatSelect.value = "extracurricular";
-        } else if (/\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical)\b/i.test(val)) {
-          schedCatSelect.value = "exam";
-        } else if (/\b(self[\s-]?study|study|revision|revise|prep|mock\s+test|practice)\b/i.test(val)) {
-          schedCatSelect.value = "study";
+        if (schedClassifyTimer) clearTimeout(schedClassifyTimer);
+        if (!val) {
+          setSchedCatHint("");
+          return;
         }
+        const localHit = resolveLocalCategoryHint(val);
+        if (localHit) {
+          setSchedCatHint(`Auto-detected: ${localHit.category} (${localHit.reason})`);
+          return;
+        }
+        setSchedCatHint("Auto-detecting...");
+        schedClassifyTimer = setTimeout(async () => {
+          if (schedCatUserLocked || schedTitleInput.value.trim() !== val) return;
+          const aiHit = await classifyWithServer(val, schedStartInput?.value, schedEndInput?.value);
+          if (aiHit && aiHit.category) {
+            setSchedCatHint(`Auto-detected: ${aiHit.category} (${aiHit.reason || "AI"})`);
+          } else {
+            setSchedCatHint("");
+          }
+        }, 450);
       });
     }
 
     // Save Tab 3: Class / Extracurricular
     if (schedForm) {
-      schedForm.addEventListener("submit", (e) => {
+      schedForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         clearError();
 
         const title = schedTitleInput.value.trim();
-        let category = schedCatSelect.value;
+        let rawCat = schedCatSelect.value;
         const dayKey = schedDaySelect.value;
         const start = schedStartInput.value;
         const end = schedEndInput.value;
@@ -3877,29 +4038,51 @@
           return;
         }
 
-        // Guardrail: never label obvious sports/movies/clubs as lecture
-        if (
-          category === "lecture" &&
-          /\b(badminton|football|cricket|basketball|tennis|gym|workout|movie|cinema|film|sport|club|drama|rehearsal|music|dance|match|outing|dinner)\b/i.test(title)
-        ) {
-          category = "extracurricular";
+        if (rawCat === "AUTO") {
+          const localHit = resolveLocalCategoryHint(title);
+          if (localHit) {
+            rawCat = localHit.category;
+          } else {
+            const aiHit = await classifyWithServer(title, start, end);
+            rawCat = (aiHit && aiHit.category) ? aiHit.category : "PERSONAL";
+          }
         }
+
+        const catMapToInternal = {
+          CLASS: "lecture",
+          EXAM: "exam",
+          STUDY: "study",
+          DUE: "deadline",
+          CLUB: "extracurricular",
+          PERSONAL: "extracurricular",
+          lecture: "lecture",
+          exam: "exam",
+          study: "study",
+          extracurricular: "extracurricular"
+        };
+        const badgeLabel = ["CLASS", "EXAM", "STUDY", "DUE", "CLUB", "PERSONAL"].includes(rawCat)
+          ? rawCat
+          : "PERSONAL";
+        const category = catMapToInternal[rawCat] || "extracurricular";
 
         const newId = slugifyId("sched", `${title}-${dayKey}-${start}`);
         const metaMap = {
-          lecture: "Custom Class",
-          exam: "Exam / Test",
-          study: "Study Block",
-          extracurricular: "Custom Club"
+          CLASS: "Custom Class",
+          EXAM: "Exam / Test",
+          STUDY: "Study Block",
+          DUE: "Task / Due",
+          CLUB: "Club / Sport",
+          PERSONAL: "Personal"
         };
         const newEntry = {
           id: newId,
           dayKey,
           category,
+          badgeLabel,
           time: `${start}–${end}`,
           title,
           subjectId: null,
-          meta: metaMap[category] || "Custom Block"
+          meta: metaMap[badgeLabel] || "Custom Block"
         };
         customEntries.scheduleItems.push(newEntry);
 
@@ -3913,6 +4096,9 @@
         }
 
         schedTitleInput.value = "";
+        schedCatSelect.value = "AUTO";
+        schedCatUserLocked = false;
+        setSchedCatHint("");
         refreshAllViews();
         closeModal();
         checkAndPromptConflicts();
@@ -4431,6 +4617,66 @@
           userMenuBtn.setAttribute("aria-expanded", "false");
         }
       });
+
+      const autoFixBtn = document.getElementById("auto-fix-cats-btn");
+      if (autoFixBtn) {
+        autoFixBtn.addEventListener("click", async () => {
+          userMenuDropdown.classList.add("hidden");
+          userMenuBtn.setAttribute("aria-expanded", "false");
+          if (!activeUserId) return;
+          const items = currentUserData.schedule_items || [];
+          const knownSubjs = (currentUserData.subjects || []).map((s) => String(s.name || s.shortName || "").trim()).filter(Boolean);
+          const knownLow = new Set(knownSubjs.map((s) => s.toLowerCase()));
+          let fixedCount = 0;
+
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            const t = String(it.title || "").trim();
+            const tLow = t.toLowerCase();
+            if (!t || /\bcollege\s*(time|hours)\b/i.test(t) || knownLow.has(tLow)) continue;
+            const curBadge = String(it.badgeLabel || it.badge_label || "").toUpperCase();
+            const isLegacyClass = (it.category === "lecture" || !it.category || curBadge === "CLASS");
+            if (!isLegacyClass) continue;
+
+            const learned = (currentUserData.learnedCategories && currentUserData.learnedCategories[tLow]) || null;
+            let nextCat = learned;
+            if (!nextCat) {
+              try {
+                const res = await fetch("/api/classify-item", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    title: t,
+                    known_subjects: knownSubjs,
+                    learned_examples: currentUserData.learnedCategories || {}
+                  })
+                });
+                if (res.ok) {
+                  const data = await res.json();
+                  if (data && data.category) nextCat = data.category;
+                }
+              } catch {
+                // ignore transient network error
+              }
+            }
+            if (nextCat && nextCat !== "CLASS") {
+              const catMap = { EXAM: "exam", STUDY: "study", DUE: "deadline", CLUB: "extracurricular", PERSONAL: "extracurricular" };
+              items[i] = { ...it, badgeLabel: nextCat, category: catMap[nextCat] || "extracurricular" };
+              fixedCount += 1;
+            }
+          }
+
+          if (fixedCount > 0) {
+            customEntries.scheduleItems = items;
+            saveUserData(activeUserId, currentUserData);
+            refreshAllViews();
+            checkAndPromptConflicts();
+            showToast(`✓ Auto-fixed ${fixedCount} item categor${fixedCount === 1 ? "y" : "ies"}.`);
+          } else {
+            showToast("All categories look accurate.");
+          }
+        });
+      }
     }
 
     if (exportBtn) {
@@ -4612,6 +4858,9 @@
     const splitForm = document.getElementById("form-split-block");
     const editTitleInput = document.getElementById("edit-block-title");
     const editCatSelect = document.getElementById("edit-block-category");
+    const editVenueInput = document.getElementById("edit-block-venue");
+    const editNotesInput = document.getElementById("edit-block-notes");
+    const editPersonalMetaWrap = document.getElementById("edit-personal-meta-wrap");
     const editDateInput = document.getElementById("edit-block-date");
     const editItemTypeWrap = document.getElementById("edit-block-item-type-wrap");
     const editItemTypeSelect = document.getElementById("edit-block-item-type");
@@ -4620,6 +4869,27 @@
     const editAttWrap = document.getElementById("edit-attendance-wrap");
     const dupDaySelect = document.getElementById("duplicate-block-day");
     const dupDayBtn = document.getElementById("duplicate-block-btn");
+
+    function applyEditModalCategoryVisibility(catValue) {
+      const cat = String(catValue || "CLASS").toUpperCase();
+      const isClass = cat === "CLASS";
+      const isStudyOrExam = cat === "STUDY" || cat === "EXAM";
+      const isPersonalOrClub = cat === "CLUB" || cat === "PERSONAL";
+      const fcBtn = document.getElementById("open-block-flowchart-btn");
+      const confWrap = document.getElementById("edit-confidence-wrap");
+
+      if (splitTabBtn) splitTabBtn.classList.toggle("hidden", selectedKind !== "schedule" || !isClass);
+      if (editAttWrap) editAttWrap.classList.toggle("hidden", selectedKind !== "schedule" || !isClass);
+      if (confWrap) confWrap.classList.toggle("hidden", !isClass && !isStudyOrExam);
+      if (fcBtn) fcBtn.classList.toggle("hidden", !isStudyOrExam);
+      if (editPersonalMetaWrap) editPersonalMetaWrap.classList.toggle("hidden", !isPersonalOrClub);
+    }
+
+    if (editCatSelect) {
+      editCatSelect.addEventListener("change", () => {
+        applyEditModalCategoryVisibility(editCatSelect.value);
+      });
+    }
 
     const splitList = document.getElementById("split-periods-list");
     const addPeriodBtn = document.getElementById("add-split-period-btn");
@@ -4775,11 +5045,16 @@
           block.badgeLabel ||
           (block.category === "study"
             ? "STUDY"
-            : block.category === "extracurricular"
-              ? "CLUB"
-              : "CLASS");
-        editCatSelect.value = defaultCat;
+            : block.category === "exam"
+              ? "EXAM"
+              : block.category === "extracurricular"
+                ? "CLUB"
+                : "CLASS");
+        editCatSelect.value = defaultCat === "EVENT" ? "CLUB" : defaultCat;
+        applyEditModalCategoryVisibility(editCatSelect.value);
       }
+      if (editVenueInput) editVenueInput.value = block.venue || "";
+      if (editNotesInput) editNotesInput.value = block.notes || "";
 
       if (splitList) {
         splitList.innerHTML = "";
@@ -5144,14 +5419,26 @@
         CLASS: "lecture",
         STUDY: "study",
         CLUB: "extracurricular",
-        EXAM: "deadline",
-        EVENT: "deadline",
+        PERSONAL: "extracurricular",
+        EXAM: "exam",
         DUE: "deadline"
       };
+      const nextVenue = editVenueInput ? editVenueInput.value.trim() : "";
+      const nextNotes = editNotesInput ? editNotesInput.value.trim() : "";
 
       const idx = currentUserData.schedule_items.findIndex((item) => item.id === selectedBlockId);
+      let learnedMsg = "";
       if (idx >= 0) {
         const prev = currentUserData.schedule_items[idx];
+        const prevBadge = String(prev.badgeLabel || prev.badge_label || (prev.category === "study" ? "STUDY" : prev.category === "extracurricular" ? "CLUB" : "CLASS")).toUpperCase();
+        if (prevBadge !== nextCat && !/\bcollege\s*(time|hours)\b/i.test(nextTitle)) {
+          if (!currentUserData.learnedCategories || typeof currentUserData.learnedCategories !== "object") {
+            currentUserData.learnedCategories = {};
+          }
+          currentUserData.learnedCategories[nextTitle.toLowerCase().replace(/\s+/g, " ")] = nextCat;
+          const labelMap = { CLASS: "Class", EXAM: "Exam", STUDY: "Study", DUE: "Due", CLUB: "Extracurricular", PERSONAL: "Personal" };
+          learnedMsg = `Learned: ${nextTitle} → ${labelMap[nextCat] || nextCat}`;
+        }
         const checkedAtt = document.querySelector('input[name="edit-attendance"]:checked')?.value;
         if (checkedAtt && selectedDayIso) {
           if (!currentUserData.preferences.attendance) {
@@ -5165,6 +5452,8 @@
           title: nextTitle,
           category: catToSched[nextCat] || prev.category,
           badgeLabel: nextCat,
+          venue: nextVenue || null,
+          notes: nextNotes || null,
           time: `${nextStart}–${nextEnd}`,
           time_label: `${nextStart}–${nextEnd}`
         };
@@ -5173,7 +5462,8 @@
       saveUserData(activeUserId, currentUserData);
       closeBlockModal();
       refreshAllViews();
-      showToast("✓ Schedule block updated.");
+      checkAndPromptConflicts();
+      showToast(learnedMsg ? `✓ ${learnedMsg}` : "✓ Schedule block updated.");
     });
 
     splitForm.addEventListener("submit", (e) => {

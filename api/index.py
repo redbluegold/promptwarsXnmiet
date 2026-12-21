@@ -2415,6 +2415,65 @@ def _parse_time_range_mins(range_str: str | None) -> tuple[int | None, int | Non
     return s_m, e_m
 
 
+CANONICAL_CATEGORIES = ("CLASS", "EXAM", "STUDY", "DUE", "CLUB", "PERSONAL")
+
+_CATEGORY_SYNONYMS: dict[str, str] = {
+    "CLASS": "CLASS",
+    "LECTURE": "CLASS",
+    "LAB": "CLASS",
+    "PRACTICAL": "CLASS",
+    "TUTORIAL": "CLASS",
+    "PERIOD": "CLASS",
+    "COURSE": "CLASS",
+    "EXAM": "EXAM",
+    "TEST": "EXAM",
+    "QUIZ": "EXAM",
+    "VIVA": "EXAM",
+    "PRESENTATION": "EXAM",
+    "ASSESSMENT": "EXAM",
+    "MIDSEM": "EXAM",
+    "ENDSEM": "EXAM",
+    "STUDY": "STUDY",
+    "REVISION": "STUDY",
+    "PREP": "STUDY",
+    "SELF_STUDY": "STUDY",
+    "SELF-STUDY": "STUDY",
+    "FOCUS": "STUDY",
+    "DUE": "DUE",
+    "TASK": "DUE",
+    "ASSIGNMENT": "DUE",
+    "HOMEWORK": "DUE",
+    "SUBMISSION": "DUE",
+    "DEADLINE": "DUE",
+    "CLUB": "CLUB",
+    "EXTRACURRICULAR": "CLUB",
+    "SPORT": "CLUB",
+    "SPORTS": "CLUB",
+    "CLUBS": "CLUB",
+    "WORKSHOP": "CLUB",
+    "EVENT": "CLUB",
+    "REHEARSAL": "CLUB",
+    "HACKATHON": "CLUB",
+    "PERSONAL": "PERSONAL",
+    "LEISURE": "PERSONAL",
+    "HOBBY": "PERSONAL",
+    "GYM": "PERSONAL",
+    "WORKOUT": "PERSONAL",
+    "MOVIE": "PERSONAL",
+    "ERRAND": "PERSONAL",
+    "SOCIAL": "PERSONAL",
+    "HEALTH": "PERSONAL",
+}
+
+
+def normalize_category(raw_category: Any, default: str = "PERSONAL") -> str:
+    """Normalize any category alias into the 6 canonical StudyOS categories."""
+    token = str(raw_category or "").strip().upper().replace(" ", "_")
+    if not token:
+        return default
+    return _CATEGORY_SYNONYMS.get(token, default)
+
+
 _COLLEGE_CONTAINER_RE = re.compile(r"\bcollege\s*(time|hours)\b", re.IGNORECASE)
 _EXTRACURRICULAR_KEYWORDS_RE = re.compile(
     r"\b(badminton|football|cricket|basketball|tennis|swim(?:ming)?|gym|workout|movie|cinema|film|sport|sports|club|drama|rehearsal|music|dance|match|outing|dinner|lunch|party|hangout|gaming|personal|leisure)\b",
@@ -2532,6 +2591,125 @@ def find_conflicts(
                     }
                 )
     return conflicts
+
+
+class ClassifyItemRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=160)
+    start_time: str | None = None
+    end_time: str | None = None
+    known_subjects: list[str] = Field(default_factory=list)
+    learned_examples: dict[str, str] = Field(default_factory=dict)
+
+
+CLASSIFY_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "category": {
+            "type": "string",
+            "enum": ["CLASS", "EXAM", "STUDY", "DUE", "CLUB", "PERSONAL"],
+        },
+        "item_type": {"type": "string", "enum": ["event", "task"]},
+        "confidence": {"type": "number"},
+        "reason": {"type": "string"},
+    },
+    "required": ["category", "item_type", "confidence", "reason"],
+}
+
+
+def _local_classify_item(
+    title: str,
+    known_subjects: list[str],
+    learned_examples: dict[str, str],
+) -> dict[str, Any] | None:
+    """Fast 0ms local classifier using learned user corrections and known subjects."""
+    norm = re.sub(r"\s+", " ", title.strip().lower())
+    for k, v in (learned_examples or {}).items():
+        if re.sub(r"\s+", " ", str(k).strip().lower()) == norm:
+            cat = normalize_category(v)
+            return {
+                "category": cat,
+                "item_type": "task" if cat == "DUE" else "event",
+                "confidence": 1.0,
+                "reason": "Learned from your past correction",
+            }
+    if re.search(r"\b(class\s+test|test|exam|quiz|mid[\s-]?sem|end[\s-]?sem|viva|practical|presentation)\b", norm):
+        return {"category": "EXAM", "item_type": "event", "confidence": 0.9, "reason": "Assessment keyword"}
+    if re.search(r"\b(assignment|submission|submit|journal|homework|hw|deadline|due)\b", norm):
+        return {"category": "DUE", "item_type": "task", "confidence": 0.9, "reason": "Submission keyword"}
+    if re.search(r"\b(self[\s-]?study|revision|revise|prep|practice|focus\s+block)\b", norm):
+        return {"category": "STUDY", "item_type": "event", "confidence": 0.9, "reason": "Study/revision keyword"}
+    if re.search(r"\b(badminton|football|cricket|basketball|tennis|swim(?:ming)?|club|drama|rehearsal|music|dance|hackathon|workshop|match|sport|sports)\b", norm):
+        return {"category": "CLUB", "item_type": "event", "confidence": 0.92, "reason": "Club/sport/extracurricular keyword"}
+    if re.search(r"\b(movie|cinema|film|gym|workout|outing|dinner|lunch|party|hangout|errand|doctor|dentist|rest|nap|personal)\b", norm):
+        return {"category": "PERSONAL", "item_type": "event", "confidence": 0.92, "reason": "Personal/leisure keyword"}
+    for subj in known_subjects or []:
+        s_norm = str(subj or "").strip().lower()
+        if s_norm and (s_norm in norm or norm in s_norm):
+            return {
+                "category": "CLASS",
+                "item_type": "event",
+                "confidence": 0.88,
+                "reason": f"Matches subject: {subj}",
+            }
+    return None
+
+
+@app.post("/api/classify-item")
+def classify_item(payload: ClassifyItemRequest):
+    """Context-aware 3-layer micro-classifier returning canonical StudyOS category."""
+    title = payload.title.strip()
+    local_hit = _local_classify_item(title, payload.known_subjects, payload.learned_examples)
+    if local_hit and local_hit["confidence"] >= 0.88:
+        return local_hit
+
+    subjects_str = ", ".join(payload.known_subjects[:20]) if payload.known_subjects else "none"
+    examples_str = (
+        "; ".join(f"{k} -> {normalize_category(v)}" for k, v in list(payload.learned_examples.items())[:15])
+        if payload.learned_examples
+        else "none"
+    )
+    prompt = (
+        "Classify this student calendar item into EXACTLY one canonical category and return JSON only.\n"
+        f"Title: {title}\n"
+        f"Time: {payload.start_time or 'none'} - {payload.end_time or 'none'}\n"
+        f"Known student subjects: {subjects_str}\n"
+        f"User learned examples: {examples_str}\n\n"
+        "Categories:\n"
+        "- CLASS: lectures, labs, tutorials, college periods matching a known subject or academic department\n"
+        "- EXAM: tests, quizzes, midsems, endsems, vivas, presentations, practical exams\n"
+        "- STUDY: self-study, revision, exam prep, practice blocks\n"
+        "- DUE: assignments, lab journals, submissions, homework tasks\n"
+        "- CLUB: extracurriculars, sports, clubs, rehearsals, hackathons, workshops\n"
+        "- PERSONAL: movies, outings, gym, appointments, errands, rest, social plans\n\n"
+        "Never force unknown activities into CLASS; use PERSONAL when unsure.\n"
+        'Return JSON: {"category":"...","item_type":"event"|"task","confidence":0.0-1.0,"reason":"short reason"}'
+    )
+    try:
+        parsed, provider = call_ai_json(
+            prompt,
+            json_schema=CLASSIFY_ITEM_SCHEMA,
+            schema_name="studyos_classify_item",
+        )
+        cat = normalize_category(parsed.get("category"), default="PERSONAL")
+        item_type = str(parsed.get("item_type") or ("task" if cat == "DUE" else "event")).lower()
+        if item_type not in {"event", "task"}:
+            item_type = "task" if cat == "DUE" else "event"
+        return {
+            "category": cat,
+            "item_type": item_type,
+            "confidence": float(parsed.get("confidence", 0.8)),
+            "reason": str(parsed.get("reason") or f"Classified by {provider}")[:120],
+        }
+    except Exception:
+        if local_hit:
+            return local_hit
+        return {
+            "category": "PERSONAL",
+            "item_type": "event",
+            "confidence": 0.4,
+            "reason": "Defaulted to PERSONAL (AI unavailable)",
+        }
 
 
 OMNI_PARSE_SCHEMA: dict[str, Any] = {
